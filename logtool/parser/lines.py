@@ -18,16 +18,19 @@ import re
 # pattern claimed so you can tell if you are on an unexpected format.
 _STAMP = r"(?P<date>\d{4}-\d\d-\d\d)[ T](?P<time>(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)[,.]?(?P<ms>\d+)?\s+"
 _DB = r"(?P<db>\S*[^\s:])"          # a database name never ends in ':' (that would be the logger)
+# the logger; 19.x suffixes the server's with its class (odoo.service.server.PreforkServer, .WorkerCron, ...):
+# read as odoo.service.server, the name the server events and the cron kills are matched on
+_LOGGER = r"(?P<logger>odoo\.service\.server(?=(?:\.\w+)?:)|[\w.\-]+)(?:\.\w+)?:\s?"
 HEADERS = [
     # 2026-09-13 22:00:09,711 2422355 WARNING db-name py.warnings: msg
     ("odoo", re.compile(
-        r"^" + _STAMP + r"(?P<proc>\S+)\s+(?P<level>[A-Z]+)\s+" + _DB + r"\s+(?P<logger>[\w.\-]+):\s?(?P<msg>.*)$")),
+        r"^" + _STAMP + r"(?P<proc>\S+)\s+(?P<level>[A-Z]+)\s+" + _DB + r"\s+" + _LOGGER + r"(?P<msg>.*)$")),
     # same, without the dbname column
     ("odoo-nodb", re.compile(
-        r"^" + _STAMP + r"(?P<proc>\S+)\s+(?P<level>[A-Z]+)\s+(?P<logger>[\w.\-]+):\s?(?P<msg>.*)$")),
+        r"^" + _STAMP + r"(?P<proc>\S+)\s+(?P<level>[A-Z]+)\s+" + _LOGGER + r"(?P<msg>.*)$")),
     # a syslog/docker prefix in front of either of the above
     ("prefixed", re.compile(
-        r"^.*?" + _STAMP + r"(?P<proc>\S+)\s+(?P<level>[A-Z]+)\s+(?:" + _DB + r"\s+)?(?P<logger>[\w.\-]+):\s?(?P<msg>.*)$")),
+        r"^.*?" + _STAMP + r"(?P<proc>\S+)\s+(?P<level>[A-Z]+)\s+(?:" + _DB + r"\s+)?" + _LOGGER + r"(?P<msg>.*)$")),
 ]
 
 # The access line. Its shape changed between Odoo versions:
@@ -42,6 +45,13 @@ ACCESS = re.compile(
     r'\s+(?P<status>\d{3})\s+(?P<size>\S+)'
     r'(?:\s+(?P<nq>\d+)\s+(?P<qt>[\d.]+)\s+(?P<ot>[\d.]+))?(?:\s+(?P<mode>ro->rw|ro|rw|-))?')
 ACCESS_LOGGERS = ("werkzeug", "odoo.http.server")
+
+
+def access_start(msg, t_end):
+    """When the request of access line `msg`, logged at second `t_end`, began (its SQL and other seconds before it);
+    None when the line has no timing."""
+    m = ACCESS.match(msg)
+    return t_end - float(m.group("qt")) - float(m.group("ot")) if m and m.group("qt") else None
 ANSI = re.compile(r"\x1b\[[0-9;]*m")                 # colored console logs
 
 LOGIN_MSG = re.compile(r"^Login (?P<res>successful|failed) for login:(?P<login>\S+)")

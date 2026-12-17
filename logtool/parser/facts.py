@@ -3,7 +3,7 @@
 An operation or a message is one row because ids, clients and numbers are collapsed. Each row keeps a bounded
 count of those values per kind of detail, {detail: {value: n}} (`_fact`), and a filter on them keeps only the
 occurrences that carry a picked value (`_facts_ok`, `_op_filter_ok`). Also here: the fields a domain can test
-on one occurrence (`request_fields`, `job_fields`, `issue_fields`).
+on one occurrence (`request_fields`, `job_fields`, `issue_fields`), and why a request or job failed (`failure`).
 """
 
 from __future__ import annotations
@@ -27,11 +27,39 @@ ISSUE_MORE_LINES = 60       # continuation lines (message body, traceback) searc
 ISSUE_NUMS = 6              # numbers of one message head remembered, each under the word that precedes it
 CLIENT_KEEP = 500           # clients (ip, or ip + session from 19.4) whose activity over time is kept
 CLIENT_OTHER = "(other clients)"
+IP_KEEP = 50000             # client IPs whose totals are kept (requests, seconds, first and last minute), per parsed piece
 # "Sorry, Jane (id=69) doesn't have ...", "uid 69", "user_id: 69"; "sale.order(12, 13)", "(sale.order: 12)"
 USER_ID = re.compile(r"\(id=(\d+)\)|\buid\b\W{0,3}(\d+)|\buser(?:_id)?\b\W{1,3}(\d+)", re.I)
 RECORDS = re.compile(r"\b([a-z]\w*(?:\.\w+)+)\((\d+(?:, ?\d+)*),?\)|\(([a-z]\w*(?:\.\w+)+): (\d+)")
 NUM_LABEL = re.compile(r"([A-Za-z_][\w.]*)\W{0,3}$")
 
+
+
+def ip_total(totals, ip, minute, secs):
+    """One request of client `ip` in `minute` that took `secs`, into totals {ip: [requests, seconds, first minute,
+    last minute]} (at most IP_KEEP IPs: past them, a new IP is left out)."""
+    it = totals.get(ip)
+    if it is not None:
+        it[0] += 1
+        it[1] += secs
+        if minute < it[2]:
+            it[2] = minute
+        elif minute > it[3]:
+            it[3] = minute
+    elif len(totals) < IP_KEEP:
+        totals[ip] = [1, secs, minute, minute]
+
+
+def merge_ip_totals(mine, theirs):
+    """ip_total()'s totals of another piece, added to `mine` (merged pieces keep every IP)."""
+    for ip, (n, secs, m0, m1) in theirs.items():
+        it = mine.get(ip)
+        if it is None:
+            mine[ip] = [n, secs, m0, m1]
+        else:
+            it[0] += n
+            it[1] += secs
+            it[2], it[3] = min(it[2], m0), max(it[3], m1)
 
 def _fact(d, slot, value, n=1):
     """Count `value` under `slot` in a facts dict {slot: {value: n}}, keeping at most FACT_KEEP distinct values."""
@@ -154,19 +182,43 @@ def request_facts(ip, session, path, collapsed, seconds):
     return have
 
 
-def request_fields(fam, app, det, status, method, qt, ot, nq, ip, session, path, logged=None):
-    """Everything a domain (see dom_compile) can test on one request."""
+FAIL_ERROR = "ERROR logged"
+
+
+def failure(status=None, err=False, facts=()):
+    """Why one request or job failed, as a tuple of causes (empty: it did not): its HTTP status (a 5xx, or a 4xx
+    other than 404), a cron or automation run that ended "failed" or was killed, and `err`, an ERROR / CRITICAL
+    logged while it ran. Odoo answers a failed RPC call (UserError, AccessError ...) with HTTP 200, so `err` is
+    what finds most failures."""
+    c = ()
+    if status:
+        if status[0] == "5":
+            c = ("HTTP 5xx",)
+        elif status[0] == "4" and status != "404":
+            c = ("HTTP 4xx",)
+    for slot, v in facts:
+        if slot == "status" and (v == "failed" or v.startswith("killed")):
+            c += (v,)
+    return c + (FAIL_ERROR,) if err else c
+
+
+def request_fields(fam, app, det, status, method, qt, ot, nq, ip, session, path, logged=None, err=False):
+    """Everything a domain (see dom_compile) can test on one request. err: an ERROR was logged while it ran."""
+    fail = failure(status, err)
     return {"kind": "request", "operation": det, "app": app, "type": fam, "duration": qt + ot, "sql_s": qt,
             "python_s": ot, "queries": nq, "http_status": int(status) if status.isdigit() else status,
             "method": method, F_IP: ip, F_SESSION: None if session == "-" else session, F_URL: path,
-            F_LOGGED_USER: (logged or {}).get(F_LOGGED_USER, set()), F_LOGGED_REC: (logged or {}).get(F_LOGGED_REC, set())}
+            F_LOGGED_USER: (logged or {}).get(F_LOGGED_USER, set()), F_LOGGED_REC: (logged or {}).get(F_LOGGED_REC, set()),
+            "failed": bool(fail), "failure": set(fail)}
 
 
-def job_fields(fam, app, det, seconds, nq, facts, logged=None):
+def job_fields(fam, app, det, seconds, nq, facts, logged=None, err=False):
+    fail = failure(None, err, facts)
     f = {"kind": "job", "operation": det, "app": app, "type": fam, "duration": seconds, "queries": nq,
          "cron id": set(), "status": set(), "remaining": set(), "rule id": set(), "records processed": set(),
          "modules": set(),
-         F_LOGGED_USER: set((logged or {}).get(F_LOGGED_USER, ())), F_LOGGED_REC: set((logged or {}).get(F_LOGGED_REC, ()))}
+         F_LOGGED_USER: set((logged or {}).get(F_LOGGED_USER, ())), F_LOGGED_REC: set((logged or {}).get(F_LOGGED_REC, ())),
+         "failed": bool(fail), "failure": set(fail)}
     for slot, v in facts:
         f.setdefault(slot, set()).add(v)
     return f

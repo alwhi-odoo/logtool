@@ -72,6 +72,13 @@ def test_export_html_shows_only_the_selected_database_and_censors_lines_without_
     f = snap["focus"]
     assert snap["view"]["focus"] == [f["from"], f["to"]] == [w[0] + 60, w[0] + 180] and f["base"] == 1, f
     assert all(f["from"] // 60 <= m < -(-f["to"] // 60) for m, *_ in f["all"]), f["all"]      # (its last minute: whole)
+    q = "exclude_db=othercustomer&from=%d&to=%d&from2=%d&to2=%d&view=%s" % (w[0], w[0] + 30, w[0] + 30, w[1], quote(json.dumps(view)))
+    page = c.get("/api/export_html?" + q).get_data(as_text=True)                # comparing: B is censored the same way
+    for secret in ("othercustomer", "10.9.9.9", "10.8.8.8", "bob@corp.com"):
+        assert secret not in page, secret
+    snap = json.loads(re.search(r'id="snapshot">(.*?)</script>', page, re.S).group(1))
+    sel = [d for k, d in snap["cmp"]["details"].items() if "selector" in k]
+    assert sel and [ip[:3] for ip in facts(sel[0]["facts"])["client IP"]] == ["ip-"], sel
     was, web.export_html.HTML_OP_DETAILS = web.export_html.HTML_OP_DETAILS, 0                               # past the top rows: every job still has its details
     try:
         r = c.get("/api/export_html?exclude_db=othercustomer&view=" + quote(json.dumps({"items": []})))
@@ -99,7 +106,7 @@ def test_export_text_holds_one_database_and_every_occurrence_in_time_order(c):
     assert "otherdb" not in text and "10.9.9.9" not in text, text  # the other database's lines: not even as context
     hist, table, raw = text.split("=" * 100)
     assert hist.startswith("REQUESTS OVER TIME") and "#" in hist and table.strip().startswith("OPERATIONS (2,")
-    assert re.search(r"\n%s +3 +300\n" % re.escape(OP), table), table       # name, calls, avg ms
+    assert re.search(r"\n%s +3 +0 +300\n" % re.escape(OP), table), table    # name, calls, fails, avg ms
     assert "client IP" not in table and "10.0.0.2" not in table and "cron id" in table, table   # its details, but its clients
     heads = re.findall(r"\n\[\d+\] (\S+ \S+)  (.+?)  \(", raw)
     assert [h[0][11:] for h in heads] == ["13:04:00", "13:05:09", "13:06:09", "13:08:00"], heads   # both files, oldest first
@@ -143,3 +150,27 @@ def test_export_keeps_common_words_and_blanks_real_names(c):
     assert "acme-production" in text, "only whole names are blanked"
     assert web.scrub._secret_names(set(), [{"name": "acme-prod.log.gz"}, {"name": "odoo.log"}, {"name": "db.log"}]) == ["acme-prod"]
     assert web.scrub._scrub("at 13:05:09 from fe80::1%eth0", []) == "at 13:05:09 from [ip]"
+
+
+@case
+def test_export_html_carries_the_compared_interval(c):
+    import json
+    import re
+    from urllib.parse import quote
+    from support import FF_LOG
+    upload(c, "f.log", FF_LOG)
+    w = analyze(c)[1]["window"]
+    a, b = (w[0], w[0] + 300), (w[0] + 1200, w[1])
+    view = quote(json.dumps({"items": []}))
+    snap = lambda q: json.loads(re.search(r'id="snapshot">(.*?)</script>',            # noqa: E731
+                                          c.get("/api/export_html?view=" + view + q).get_data(as_text=True), re.S).group(1))
+    s = snap("&from=%d&to=%d&from2=%d&to2=%d" % (a + b))
+    assert s["analyze"]["interval"] == list(a) and s["cmp"]["analyze"]["interval"] == list(b), s["cmp"]["analyze"]["interval"]
+    calls = lambda an: {r["operation"]: r["calls"] for r in an["view"]["rows"]}     # noqa: E731
+    assert calls(s["analyze"])[OP] == 2 and calls(s["cmp"]["analyze"])[OP] == 1
+    assert s["cmp"]["details"]["operation\x1f" + OP]["calls"] == 1 and s["details"]["operation\x1f" + OP]["calls"] == 2
+    assert s["focus"]["segs"] == [list(a), list(b)] and "compared" in s["filter"], (s["focus"], s["filter"])
+    assert snap("&from=%d&to=%d" % a)["cmp"] is None
+    s = snap("&from=%d&to=%d&from2=%d&to2=%d" % (a + (w[0] - 999, w[1] + 999)))   # B covering the whole log: still compared
+    assert s["cmp"] and s["cmp"]["analyze"]["interval"] is None and calls(s["cmp"]["analyze"])[OP] == 3, s["cmp"] and s["cmp"]["analyze"]["interval"]
+    assert s["focus"]["segs"] == [list(w)] and "compared" in s["filter"], s["focus"]

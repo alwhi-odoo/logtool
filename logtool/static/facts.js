@@ -28,6 +28,16 @@ function toggleFact(by, name, slot, value) {
     factsChanged();
 }
 
+// one detail of an item filtered to exactly these values (none: not filtered on it any more)
+function setFact(by, name, slot, values) {
+    let f = ffFind(by, name);
+    if (!f && !values.length) return;
+    if (!f) state.factFilters.push(f = {by, name, facts: {}});
+    if (values.length) f.facts[slot] = values; else delete f.facts[slot];
+    if (!Object.keys(f.facts).length) state.factFilters.splice(state.factFilters.indexOf(f), 1);
+    factsChanged();
+}
+
 function clearFacts(by, name) {                         // one row's filters, or every one (by = null)
     state.factFilters = by ? state.factFilters.filter(f => ffKey(f.by, f.name) !== ffKey(by, name)) : [];
     factsChanged();

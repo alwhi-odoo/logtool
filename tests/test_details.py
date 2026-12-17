@@ -238,3 +238,43 @@ def test_equally_slow_lines_list_in_the_order_the_files_were_loaded(c):
     analyze(c)
     out = c.get("/api/op_lines?order=slow&by=operation&name=" + OP.replace(" ", "%20")).get_json()
     assert [o["file_name"] for o in out] == names, out                    # (not in the order of their random ids)
+
+
+@case
+def test_the_log_around_a_line_skips_the_databases_left_out(c):
+    other = RPC.replace(b"mydb", b"otherdb").replace(b"4242", b"4343")
+    upload(c, "d.log", other % b"0.1" + RPC % b"0.2" + other % b"0.3" + RPC % b"0.4" + other % b"0.5")
+    fid = analyze(c)[1]["files"][0]["id"]
+    q = "/api/issue_context?file=%s&line=4&before=5&after=5" % fid
+    assert len(c.get(q).get_json()["lines"]) == 5                          # every database's lines
+    ctx = c.get(q + "&exclude_db=otherdb").get_json()
+    assert ctx["nums"] == [2, 4] and ctx["match_at"] == 1 and not any(b"otherdb".decode() in l for l in ctx["lines"]), ctx
+    ctx = c.get(q + "&exclude_db=otherdb&exclude_db=mydb&pid=line").get_json()   # the line itself always shows
+    assert ctx["nums"] == [4], ctx
+
+
+@case
+def test_a_forms_timeline_counts_its_calls_per_bucket(c):
+    later = RPC.replace(b"13:05:09", b"13:45:09")
+    upload(c, "d.log", RPC % b"0.2" + RPC % b"0.3" + later % b"0.4")
+    analyze(c)
+    for by, name in (("operation", OP), ("app", "stock")):
+        tl = detail(c, by, name)[1]["timeline"]
+        assert tl["base"] == 1 and [(r[0] % 60, r[1]) for r in tl["rows"]] == [(5, 2), (45, 1)], (by, tl)
+
+
+@case
+def test_open_in_lnav_starts_it_at_the_line_from_this_machine_only(c):
+    import subprocess
+    from unittest import mock
+    upload(c, "d.log", RPC % b"0.1" + RPC % b"0.2")
+    fid = analyze(c)[1]["files"][0]["id"]
+    with mock.patch("shutil.which", lambda n: "/usr/bin/" + n), mock.patch.object(subprocess, "Popen") as popen:
+        r = c.post("/api/open_lnav", json={"file": fid, "line": 2})
+        assert r.status_code == 200, r.get_json()
+        cmd = popen.call_args[0][0]
+        assert cmd[0] == "/usr/bin/x-terminal-emulator" and cmd[1:5] == ["-e", "lnav", "-c", ":goto 1"], cmd   # lnav counts from 0
+        assert c.post("/api/open_lnav", json={"file": "nope", "line": 2}).status_code == 404
+        assert c.post("/api/open_lnav", json={"file": fid}).status_code == 400
+        assert c.post("/api/open_lnav", json={"file": fid, "line": 2}, environ_base={"REMOTE_ADDR": "10.0.0.9"}).status_code == 403
+        assert popen.call_count == 1

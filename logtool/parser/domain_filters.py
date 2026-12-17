@@ -48,9 +48,10 @@ def _dom_fact_pattern(node):
 
 def dom_split(node):
     """A validated tree -> what the app's own filters can hold, plus the rest:
-    {"file": [(op, values)], "database": [(op, values)], "time": [(op, seconds)], "ip": [(op, values)],
-     "facts": {(by, name): {detail: set}}, "extra": tree or None}. Raises DomainError."""
-    out = {"file": [], "database": [], "time": [], "ip": [], "facts": {}, "extra": [], "view": _dom_view_default()}
+    {"file": [(op, values)], "database": [(op, values)], "time": [(op, seconds)], "compare": [(op, seconds)],
+     "ip": [(op, values)], "facts": {(by, name): {detail: set}}, "extra": tree or None}. Raises DomainError."""
+    out = {"file": [], "database": [], "time": [], "compare": [], "ip": [], "event": [], "kill_last": [], "sq_table": [], "facts": {}, "extra": [],
+           "view": _dom_view_default()}
     focus = []
     for n in dom_conjuncts(node):
         if n[0] == "term" and n[1] in DOM_VIEW:
@@ -72,13 +73,13 @@ def dom_split(node):
                               "not inside \"|\" or \"!\"")
         if n[0] == "term" and n[1] in DOM_SELECTION:
             _, field, op, v = n
-            if field == "time":
-                out["time"].append((op, dom_parse_ts(v)))
+            if field in ("time", "compare"):
+                out[field].append((op, dom_parse_ts(v)))
             else:
                 out[field].append((op, v if isinstance(v, list) else [v]))
             continue
         if dom_mentions(n, DOM_SELECTION):
-            raise DomainError("file, database, time and ip can only be top-level conditions joined with \"&\" "
+            raise DomainError("file, database, time, compare, ip, event, kill_last and sq_table can only be top-level conditions joined with \"&\" "
                               "(they choose which log lines are read at all), not inside \"|\" or \"!\"")
         fp = _dom_fact_pattern(n)
         if fp is not None and not set(fp[2]) & set(out["facts"].get((fp[0], fp[1]), ())):
@@ -110,6 +111,7 @@ def dom_view_terms(view):
     view = view or {}
     if not isinstance(view, dict) or not all(isinstance(view.get(k, {}), dict) for k in ("table", "errors")) or \
             not isinstance(view.get("items", []), list) or not isinstance(view.get("panels_hidden", []), list) or \
+            not isinstance(view.get("markers", []), list) or \
             not (view.get("focus") is None or (isinstance(view["focus"], list) and len(view["focus"]) == 2
                                                and all(isinstance(x, (int, float)) and 0 <= x < 1e11 for x in view["focus"]))):
         raise DomainError("view: not the shape the filter editor sends")
@@ -123,28 +125,43 @@ def dom_view_terms(view):
     if v["focus"]:
         raw += [["chart.focus", ">=", ts(v["focus"][0])], ["chart.focus", "<", ts(v["focus"][1])]]
     raw.append(["chart.timezone", "=", v["timezone"]])
+    raw.append(["chart.markers", "=", v["markers"]])
     raw += [["table." + k, "=", v["table"][k]] for k in ("group", "search", "sort", "hidden_columns")]
     raw += [["errors." + k, "=", v["errors"][k]] for k in ("level", "search")]
     raw.append(["panels.hidden", "=", v["panels_hidden"]])
     return [_dom_term(t) for t in raw]
 
 
-def dom_render(exclude_files, exclude_dbs, interval, facts, extra, view=None, ips=()):
+def dom_render(exclude_files, exclude_dbs, interval, facts, extra, view=None, ips=(), compare=None, event=None, kill_last=None,
+               sq_table=None, all_dbs=None):
     """The app's filters as domain text, one top-level condition per line. exclude_dbs: names, None for the
-    lines with no database; interval: (from, to) seconds, to exclusive; facts: [(by, name, {detail: values})];
+    lines with no database; all_dbs: every database of the selected files (same names): given, the databases
+    kept are written (`in`), a much shorter list than those left out on a server of many databases;
+    interval: (from, to) seconds, to exclusive; compare: the interval compared with it
+    (only written with an interval), or None; facts: [(by, name, {detail: values})];
     extra: prefix list; ips: the client addresses the report is narrowed to."""
     parts = []
+    db_sort = lambda ds: [False if d is None else d for d in sorted(ds, key=lambda d: (d is None, d or ""))]   # noqa: E731
     if exclude_files:
         parts.append(("term", "file", "not in", sorted(exclude_files)))
-    if exclude_dbs:
-        parts.append(("term", "database", "not in",
-                      [False if d is None else d for d in sorted(exclude_dbs, key=lambda d: (d is None, d or ""))]))
-    if interval:
-        ts = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")   # noqa: E731
-        parts.append(("term", "time", ">=", ts(interval[0])))
-        parts.append(("term", "time", "<", ts(interval[1])))
+    if exclude_dbs and all_dbs is not None:
+        keep = db_sort(d for d in all_dbs if d not in set(exclude_dbs))
+        parts.append(("term", "database", "=", keep[0]) if len(keep) == 1 else ("term", "database", "in", keep))
+    elif exclude_dbs:
+        parts.append(("term", "database", "not in", db_sort(exclude_dbs)))
+    ts = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")   # noqa: E731
+    for field, iv in (("time", interval), ("compare", compare if interval else None)):
+        if iv:
+            parts.append(("term", field, ">=", ts(iv[0])))
+            parts.append(("term", field, "<", ts(iv[1])))
     if ips:
         parts.append(("term", "ip", "in", sorted(ips)))
+    if event:                                       # the server events selected: one, or several with in
+        parts.append(_dom_term(["event", "=", list(event[0])] if len(event) == 1 else ["event", "in", [list(e) for e in event]]))
+    if kill_last:                                   # the workers killed, narrowed by their last line
+        parts.append(("term", "kill_last", "=", kill_last[0]) if len(kill_last) == 1 else ("term", "kill_last", "in", list(kill_last)))
+    if sq_table:                                    # the slow queries, narrowed to the tables they read or write
+        parts.append(("term", "sq_table", "=", sq_table[0]) if len(sq_table) == 1 else ("term", "sq_table", "in", list(sq_table)))
     for by, name, fs in facts:
         terms = dom_and([("term", k, "in", sorted(v)) for k, v in sorted(fs.items())])
         parts.append(("|", ("term", DOM_FIELD_OF[by], "!=", list(name) if by == "issue" else name), terms))

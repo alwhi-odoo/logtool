@@ -41,6 +41,9 @@ def test_interval_from_chunks_matches_a_straight_parse(c):
             have = web.state.CUT_BASE[((fid,), frozenset(), lo, hi, None)]
             assert rows(have) == rows(want), (lo, hi)
             assert got["view"]["stats"]["requests"] == web.results._summary(want, [])["stats"]["requests"], (lo, hi)
+            sw, sg = web.results._server(want), got["view"]["stats"]["server"]    # the whole server's load, from chunks too
+            assert (round(sw["busy_s"], 1), sw["events"]) == (round(sg["busy_s"], 1), sg["events"]), (lo, hi, sw, sg)
+            assert sg["peak"] <= sw["peak"], (lo, hi)        # a call in flight across a chunk border can be missed there
     finally:
         PAR.PAR_MIN_TOTAL, PAR.PAR_MIN_CHUNK, PAR.PAR_MAX_CHUNK, PAR._cpus = saved
         olp.shutdown_pool()

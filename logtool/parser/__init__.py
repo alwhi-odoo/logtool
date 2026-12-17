@@ -9,6 +9,7 @@ re-exports what is used. One concern per module; each imports only from the ones
     classify        a request -> (type, app, operation); a non-request line -> event family
     jobs            cron jobs, automation rules, module loading; cron runs whose worker was killed
     bucket          Bucket (the numbers of one operation) and PackedHist (its per-minute data, packed)
+    workers         the whole server's load per minute, per worker, and its own events (restarts, kills)
     report          the text report and the rows of the tables (called by Profile.report / Profile.as_rows)
     domain          the domain filter: fields, operators, validation, prefix list <-> tree
     domain_eval     ... evaluated on one occurrence (dom_compile)
@@ -22,6 +23,6 @@ re-exports what is used. One concern per module; each imports only from the ones
 """
 
 from . import (   # noqa: F401
-    lines, logio, facts, classify, jobs, bucket, report, domain, domain_eval, domain_filters, profile, scan, slowq,
+    lines, logio, facts, classify, jobs, bucket, workers, report, domain, domain_eval, domain_filters, profile, scan, slowq,
     parallel, selftest, cli,
 )

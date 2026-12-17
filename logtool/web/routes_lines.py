@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
+import subprocess
 
 from flask import jsonify, request
 
@@ -13,7 +15,8 @@ from .. import profiler as olp
 from .reqargs import _ff_arg, _interval_arg, _issue_key_arg
 from .selection import _carried, _check_on_disk, _pieces, _prof_for, _select
 from .server import app
-from .state import FILES, LOCK, MAX_CONTEXT, MAX_ISSUE_LINES, NoData
+from .state import FILES, LOCK, LOOPBACK, MAX_CONTEXT, MAX_ISSUE_LINES, NoData
+from .util import _secs
 
 
 @app.get("/api/issue_lines")
@@ -131,11 +134,22 @@ def api_issue_context():
     if not os.path.isfile(f["path"]):
         return jsonify({"error": "%s is no longer on disk (deleted since it was loaded): unload and load it again" % f["name"]}), 410
     try:
+        pieces = [p for p in _pieces(fid, f["path"]) if p is not None]
         piece = None                                         # start at the chunk holding the first line wanted, not the top
-        for p in _pieces(fid, f["path"]):
-            if p is not None and p[2] <= max(1, line - before):
+        for p in pieces:
+            if p[2] <= max(1, line - before):
                 piece = (p[0], None, p[2])
-        out = olp.read_context(f["path"], line, before, after, piece)
+        pid = request.args.get("pid") or None                # only that process's lines ("same worker only")
+        exclude_db = set(request.args.getlist("exclude_db"))  # the databases left out: their lines are not shown
+        if pid == "line":                                    # the process that logged the line itself
+            g = olp._parse_header_g((olp.read_context(f["path"], line, 0, 0, piece)["lines"] or [""])[0])
+            pid = (g.get("proc") or "?") if g else None
+        if pid is not None or exclude_db:
+            k = next((k for k, p in enumerate(pieces) if piece and p[0] == piece[0]), None)
+            if k:                                            # its earlier lines can be far back: one chunk more
+                piece = (pieces[k - 1][0], None, pieces[k - 1][2])
+        out = olp.read_context(f["path"], line, before, after, piece, pid, exclude_db)
+        out["pid"] = pid
         by, name = request.args.get("by"), request.args.get("name")
         issue = _issue_key_arg(request.args.get("level"), request.args.get("logger"), request.args.get("msg"))
         if out["lines"]:                                     # what each line is to this occurrence, for the colors
@@ -144,4 +158,55 @@ def api_issue_context():
         return jsonify(out)
     except Exception as e:                                   # a bad log must not kill the server
         logging.getLogger("logtool").exception("issue_context failed")
+        return jsonify({"error": "%s: %s" % (type(e).__name__, e)}), 500
+
+
+@app.post("/api/open_lnav")
+def api_open_lnav():
+    """Open one loaded file in lnav, in a new terminal window of the machine logtool runs on, at one line (the
+    picked occurrence): {"file": id, "line": n}. Only for a browser on that machine, as the window opens there."""
+    if request.remote_addr not in LOOPBACK:
+        return jsonify({"error": "lnav opens on the machine logtool runs on: only a browser on that machine can open it"}), 403
+    body = request.get_json(silent=True) or {}
+    line = body.get("line")
+    if not isinstance(line, int) or line < 1:
+        return jsonify({"error": "line is required"}), 400
+    with LOCK:
+        f = FILES.get(body.get("file"))
+    if f is None:
+        return jsonify({"error": "unknown file"}), 404
+    if not os.path.isfile(f["path"]):
+        return jsonify({"error": f"{f['name']} is no longer on disk (deleted since it was loaded)"}), 410
+    term = shutil.which("x-terminal-emulator") or shutil.which("xterm")
+    if not shutil.which("lnav") or not term:
+        return jsonify({"error": "lnav and a terminal (x-terminal-emulator or xterm) must be installed"}), 400
+    subprocess.Popen([term, "-e", "lnav", "-c", f":goto {line - 1}", f["path"]], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)   # lnav counts from 0
+    return jsonify({"ok": True})
+
+
+@app.get("/api/event_lines")
+def api_event_lines():
+    """Where one server event (a row of a kind's table in the Server events panel: stamp, kind, worker) was
+    logged, re-found in the loaded files (see scan_event_lines), in the shape of /api/issue_lines; "pid" is the
+    worker the event is about, so the log around it can show only that worker's lines."""
+    stamp, kind, pid = (request.args.get("stamp") or "").replace("T", " ")[:19], request.args.get("kind"), request.args.get("pid")
+    if len(stamp) != 19 or kind not in olp.EVENT_KINDS or not pid:
+        return jsonify({"error": "stamp, kind and pid are required"}), 400
+    try:
+        t = _secs(stamp)
+        with LOCK:
+            _, inc, _, _ = _select(set(request.args.getlist("exclude_db")), set(request.args.getlist("exclude_file")), False)
+            files = [(f["id"], f["name"], f["path"]) for f in inc]
+        _check_on_disk(files)
+        out = []
+        for fid, name, path in files:
+            for piece in _pieces(fid, path, t - 1, t + 2):
+                out += [{"file": fid, "file_name": name, "line": i, "stamp": stamp.replace(" ", "T"), "pid": pid}
+                        for i in olp.scan_event_lines(path, stamp, kind, pid, piece)]
+        return jsonify(out[:MAX_ISSUE_LINES])
+    except (NoData, ValueError) as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:                                   # a bad log must not kill the server
+        logging.getLogger("logtool").exception("event_lines failed")
         return jsonify({"error": "%s: %s" % (type(e).__name__, e)}), 500

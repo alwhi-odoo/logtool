@@ -12,8 +12,11 @@ function filterParts() {
     if (state.excludedFiles.size) parts.push(plural(state.excludedFiles.size, "file") + " left out");
     if (state.excluded.size) parts.push(plural(state.excluded.size, "database") + " left out");
     if (state.interval) parts.push("time interval");
+    if (state.interval && state.cmp) parts.push("compared with B");
     if (state.ips.length) parts.push("client IP " + state.ips.join(", "));
     if (nf) parts.push(plural(nf, "item filter"));
+    if (state.killLast.length) parts.push("workers killed after " + plural(state.killLast.length, "last line"));
+    if (state.sqTables.length) parts.push("slow queries of " + plural(state.sqTables.length, "table"));
     if (state.extraDomain) parts.push(plural(domTerms(state.extraDomain), "custom condition"));
     return parts;
 }
@@ -22,20 +25,22 @@ const viewParts = () => [pickedCount() && plural(pickedCount(), "chart item"), s
 function filterCard() {
     if (SNAP) return `<div class="stat filtercard"><span class="k">Filter</span><span class="s">${esc(SNAP.filter || "the whole selection")}</span></div>`;
     const parts = filterParts(), off = state.data.imported;
+    const active = parts.length > !!state.excludedFiles.size + !!state.excluded.size;    // the Files / Databases picks are no filter
     return `<div class="stat filtercard" data-tip="${esc("The whole global filter as an Odoo-style domain, to read, copy, paste or write by hand (FILTERS.md explains the language).")}">` +
-        `<span class="k">Filter editor</span>` +
+        `<span class="k">Filter editor</span>` + (active && !off ? `<span class="s"><b class="factive">Filter active</b></span>` : "") +
         `<span class="s">${esc(off ? "not available on an imported summary" : [parts.join(" · ") || "the whole selection"].concat(viewParts()).join(" · "))}</span>` +
-        `<button class="btn ghost" id="domOpen"${off ? " disabled" : ""}>Edit filter</button></div>`;
+        `<div class="btnrow"><button class="btn ghost" id="domOpen"${off ? " disabled" : ""}>Edit filter</button>` +
+        `<button class="btn ghost" id="domReset"${off ? " disabled" : ""} data-tip="${esc("Clears the time interval, the comparison, item filters (the workers killed ones too), custom conditions, only this IP and the selected events, and puts every view setting back to its default. The Files and Databases picks stay.")}">Reset to defaults</button></div></div>`;
 }
 
 // ---- the view in the domain: chart.*, table.*, errors.*, panels.* settings (see FILTERS.md) ----
-const SERIES_PUBLIC = {req: "requests", avg_all: "avg_ms", avg_py: "avg_ms.py", avg_sql: "avg_ms.sql", tot_all: "total_ms", tot_py: "total_ms.py", tot_sql: "total_ms.sql"};
+const SERIES_PUBLIC = {req: "requests", avg_all: "avg_ms", avg_py: "avg_ms.py", avg_sql: "avg_ms.sql", tot_all: "total_ms", tot_py: "total_ms.py", tot_sql: "total_ms.sql", fails: "fails"};
 const SERIES_INTERNAL = Object.fromEntries(Object.entries(SERIES_PUBLIC).map(([k, v]) => [v, k]));
 const PANEL_PUBLIC = {hist: "chart", table: "table", sel: "selected", issues: "errors"};
 const pubSeries = set => SERIES.map(x => x.key).filter(k => set.has(k)).map(k => SERIES_PUBLIC[k]);
 const intSeries = list => new Set((list || []).map(x => SERIES_INTERNAL[x]).filter(Boolean));
-const pubCol = k => k === "family" ? "type" : k === "slowq" ? "slow_query" : k;
-const intCol = k => k === "type" ? "family" : k === "slow_query" ? "slowq" : k;
+const pubCol = k => k === "family" ? "type" : k;
+const intCol = k => k === "type" ? "family" : k;
 
 // everything the page shows besides the filter itself, in the shape the server writes as view settings
 function viewState() {
@@ -49,6 +54,7 @@ function viewState() {
         fit: !!state.histFit,
         focus: state.focus ? [state.focus.from, state.focus.to] : null,
         timezone: state.tz,
+        markers: [...state.markers],
         table: {group: pubCol(state.tableGroup), search: state.filter, sort: [pubCol(state.sort.key), state.sort.dir > 0 ? "asc" : "desc"],
                 hidden_columns: [...state.hiddenCols].filter(k => cols.has(k)).map(pubCol)},
         errors: {level: state.issueLevel, search: state.issueFilter},
@@ -70,7 +76,7 @@ function applyView(v) {
         const series = {bars: intSeries(it.bars), lines: intSeries(it.lines)};
         if (it.slow_query) {
             if (!isSqPicked(it.slow_query))
-                state.sqTags.push(Object.assign({shape: it.slow_query, label: sqLabel(sqData().labels[it.slow_query] || it.slow_query)}, series, {hue: nextHue()}));
+                state.sqTags.push(Object.assign({shape: it.slow_query, label: it.slow_query === SQ_ALL ? SQ_ALL_LABEL : sqLabel(sqData().labels[it.slow_query] || it.slow_query)}, series, {hue: nextHue()}));
             continue;
         }
         if (it.issue) {
@@ -90,9 +96,11 @@ function applyView(v) {
     store.set("histFit", state.histFit);
     focusSeq++;
     busy("focus");
-    state.focus = v.focus ? {from: v.focus[0], to: v.focus[1]} : null;
+    const two = focusTarget();                            // comparing: a focus on both intervals' span shows the two
+    state.focus = v.focus ? {from: v.focus[0], to: v.focus[1], two: !!(two && two.two && two.from === v.focus[0] && two.to === v.focus[1])} : null;
     state.focusHist = null;
     state.tz = validTz(v.timezone);
+    state.markers = new Set(v.markers);
     store.set("tz", state.tz);
     state.tableGroup = intCol(v.table.group);
     store.set("tableGroup", state.tableGroup);
@@ -116,7 +124,14 @@ function applyView(v) {
 }
 
 let domSeq = 0, domApplied = "";
-const domParams = () => selectionParams();
+const domParams = () => {                                 // A's interval, and B's
+    const p = selectionParams(state.interval);
+    if (state.interval && state.cmp) { p.set("from2", state.cmp.from); p.set("to2", state.cmp.to); }
+    if (state.selEvents.length) p.set("event", JSON.stringify(state.selEvents));
+    state.killLast.forEach(k => p.append("kill_last", k));
+    state.sqTables.forEach(k => p.append("sq_table", k));
+    return p;
+};
 function domMsg(html, err) {
     const m = $("#domMsg");
     m.innerHTML = html;
@@ -135,7 +150,11 @@ function describeDomainState(st) {
     if (st.exclude_file.length) parts.push(plural(st.exclude_file.length, "file") + " left out");
     if (st.exclude_db.length) parts.push(plural(st.exclude_db.length, "database") + " left out");
     if (st.interval) parts.push("time interval");
+    if (st.compare) parts.push("compared with B (" + fDur(st.compare[1] - st.compare[0]) + ")");
     if (st.ip.length) parts.push("client IP " + st.ip.join(", "));
+    if (st.events.length) parts.push(plural(st.events.length, "server event") + " selected");
+    if ((st.kill_last || []).length) parts.push("workers killed after " + plural(st.kill_last.length, "last line"));
+    if ((st.sq_table || []).length) parts.push("slow queries of " + plural(st.sq_table.length, "table"));
     if (st.ff.length) parts.push(plural(st.ff.length, "item") + " with item filters");
     if (st.xd) parts.push(plural(domTerms(st.xd), "custom condition") + " (checked on every request, job and warning)");
     const v = st.view, view = [plural(v.items.length, "chart item"), v.bucket === "auto" ? "auto buckets" : fSize(v.bucket) + " buckets"];
@@ -180,17 +199,43 @@ async function checkDomain() {
 async function applyDomain() {
     const st = await checkDomain();                       // never runs a filter that does not check out
     if (!st || $("#domModal").hidden) return;             // (or one whose editor was closed meanwhile)
+    await applyState(st);
+}
+
+// "Reset to defaults": the domain of the Files and Databases picks alone, every other filter and setting at its default
+async function resetFilters() {
+    const p = new URLSearchParams();
+    state.excluded.forEach(d => p.append("exclude_db", d));
+    state.excludedFiles.forEach(i => p.append("exclude_file", i));
+    try {
+        await applyState(await postDomain((await api("/api/domain?" + p)).domain));
+    } catch (e) {
+        setNotice("Could not reset the filters: " + e.message, true);
+    }
+}
+
+// a checked domain's state (see /api/domain) made the page's
+async function applyState(st) {
     const w = state.data.window;
     state.excludedFiles = new Set(st.exclude_file);
     state.excluded = new Set(st.exclude_db);
     state.factFilters = st.ff;
     state.extraDomain = st.xd;
     state.ips = st.ip;
+    state.selEvents = st.events || [];
+    state.killLast = st.kill_last || [];
+    state.sqTables = st.sq_table || [];
     state.anchor = null;
-    if (st.interval && w) {
+    if (st.interval && w && !isLive()) {
         const from = st.interval[0] ?? w[0], to = st.interval[1] ?? w[1];
-        state.interval = from <= w[0] && to >= w[1] ? null : {from, to};
+        state.interval = from <= w[0] && to >= w[1] && !st.compare ? null : {from, to};   // comparing, even the whole log is A
     } else state.interval = null;
+    state.cmp = state.interval && st.compare && w && st.compare[0] < w[1] && st.compare[1] > w[0]
+        ? {from: Math.max(st.compare[0], w[0]), to: Math.min(st.compare[1], w[1])} : null;
+    if (st.compare && !state.cmp) carryNotice = "Comparison dropped: B lies outside the loaded logs.";
+    state.cmpData = null;
+    state.cmpArm = false;
+    orderAB();
     state.dbInit = true;
     applyView(st.view);
     $("#domModal").hidden = true;

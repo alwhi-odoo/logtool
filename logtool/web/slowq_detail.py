@@ -11,7 +11,7 @@ from .. import profiler as olp
 from .details import _group_ops
 from .durations import DUR_EDGES, _bin_add, _bins
 from .selection import _base, _carried, _check_on_disk, _pieces, _select
-from .slowq import _slow_queries, _sq_get, _sq_head, _sq_shape_text
+from .slowq import _slow_queries, _sq_get, _sq_head, _sq_shape_text, _sq_tables
 from .state import LOCK, MAX_ISSUE_LINES, NOFILT
 from .util import _stamp_secs
 
@@ -29,7 +29,7 @@ def slowq_detail(qid, exclude_db, exclude_file, interval, flt=NOFILT):
     _bin_add(counts, secs)
     shown = sorted(sorted(same, key=lambda kx: -kx[1].seconds)[:MAX_ISSUE_LINES], key=lambda kx: kx[1].end)
     return {"id": qid, "t": q.end, "db": q.db, "s": q.seconds, "sql": q.sql, "cut": q.cut, "shape": q.shape,
-            "shape_text": text,
+            "shape_text": text, "tables": _sq_tables(q.shape),
             "same": {"n": len(same), "total_s": sum(secs), "max_s": secs[-1] if secs else 0,
                      "first": same[0][1].end if same else None, "last": same[-1][1].end if same else None,
                      "durations": {"bins": _bins(counts), "estimated": False},

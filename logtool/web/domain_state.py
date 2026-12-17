@@ -11,9 +11,16 @@ from .selection import _select
 from .state import FILES, LOCK, NONE_DB, NoData, ORDER
 
 
+def _bounds(conds):
+    """[(op, seconds)] -> (from, to), to exclusive, None where no condition bounds it."""
+    lo = max([v for op, v in conds if op == ">="] + [v + 1 for op, v in conds if op == ">"], default=None)
+    hi = min([v for op, v in conds if op == "<"] + [v + 1 for op, v in conds if op == "<="], default=None)
+    return lo, hi
+
+
 def domain_state(text):
     """Domain text -> the app's filter state: {"exclude_file": [ids], "exclude_db": [names], "interval":
-    [from | None, to | None] | None, "ip": [client addresses], "ff": [...], "xd": prefix list | None, "view": {items,
+    [from | None, to | None] | None, "compare": [from, to] | None (the interval compared with it), "ip": [client addresses], "ff": [...], "xd": prefix list | None, "view": {items,
     total, bucket, fit, focus, timezone, table: {group, search, sort, hidden_columns}, errors: {level, search},
     panels_hidden}} (every view setting filled in: what the domain leaves out gets its default).
     Raises DomainError / NoData with a message for the user (or agent) to fix the domain."""
@@ -53,10 +60,27 @@ def domain_state(text):
         ex_dbs = choose(dbvals, universe, "database is named")
         if universe and len(ex_dbs) >= len(universe):
             raise NoData("the domain leaves out every database of the selected files")
-    lo = max([v for op, v in parts["time"] if op == ">="] + [v + 1 for op, v in parts["time"] if op == ">"], default=None)
-    hi = min([v for op, v in parts["time"] if op == "<"] + [v + 1 for op, v in parts["time"] if op == "<="], default=None)
+    lo, hi = _bounds(parts["time"])
     if lo is not None and hi is not None and lo >= hi:
         raise NoData("the time conditions leave no time at all")
+    compare = None
+    if parts["compare"]:
+        compare = list(_bounds(parts["compare"]))
+        if None in compare or compare[0] >= compare[1]:
+            raise NoData("compare needs a lower (>=) and a higher upper (<) bound")
+        if lo is None and hi is None:
+            raise NoData("compare needs a time interval to compare with (the time conditions)")
+    events = []                                                          # the server events selected, in the order named
+    for op, vals in parts["event"]:
+        for e in (vals if op == "in" and vals and isinstance(vals[0], list) else [vals]):
+            if e not in events:
+                events.append(e)
+    kill_last = []                                                       # the kills' last lines kept, in the order named
+    for _, vals in parts["kill_last"]:
+        kill_last += [v for v in vals if v not in kill_last]
+    sq_table = []                                                        # the slow queries' tables kept
+    for _, vals in parts["sq_table"]:
+        sq_table += [v for v in vals if v not in sq_table]
     ips = None
     for _, vals in parts["ip"]:                     # several ip terms: the addresses they all name
         ips = set(vals) if ips is None else ips & set(vals)
@@ -66,7 +90,11 @@ def domain_state(text):
         "exclude_file": sorted(ex_files),
         "exclude_db": sorted(NONE_DB if d is None else d for d in ex_dbs),
         "interval": None if lo is None and hi is None else [lo, hi],
+        "compare": compare,
         "ip": sorted(ips or ()),
+        "events": events,
+        "kill_last": kill_last,
+        "sq_table": sq_table,
         "ff": [{"by": by, "name": list(name) if by == "issue" else name, "facts": {k: sorted(v) for k, v in fs.items()}}
                for (by, name), fs in parts["facts"].items()],
         "xd": olp.dom_prefix(parts["extra"]) or None,

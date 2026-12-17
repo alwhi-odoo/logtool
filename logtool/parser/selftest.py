@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import sys
 
+from .classify import classify
 from .facts import F_IP
 from .profile import Profile
 
@@ -103,7 +104,21 @@ def selftest():
     ck("server action tagged on its error",
        any(e[5] == "server action #77" for e in p.issues.values()), [e[5] for e in p.issues.values()])
     ck("language prefix stripped, shop page classified", "website" in p.fam, sorted(p.fam))
+    ck("/ai/, /my/ and /hr/get_ routes are not language prefixes",
+       [classify("POST", u)[2] for u in ("/ai/generate_response", "/my/orders", "/fr/my/orders", "/hr/get_org_chart")] ==
+       ["POST /ai/generate_response", "POST /my/orders", "POST /my/orders", "POST /hr/get_org_chart"],
+       [classify("POST", u) for u in ("/ai/generate_response", "/my/orders", "/fr/my/orders", "/hr/get_org_chart")])
+    ck("/hr/ is also Croatian: its pages join the other languages', a module's files stay its own",
+       [classify("GET", u)[2] for u in ("/hr/shop/desk-7", "/my_MM/shop/desk-7", "/hr/static/src/img/a.png")] ==
+       ["/shop/<*>", "/shop/<*>", "static hr"],
+       [classify("GET", u) for u in ("/hr/shop/desk-7", "/my_MM/shop/desk-7", "/hr/static/src/img/a.png")])
+    ck("ids, slugs and tokens collapse to one operation",
+       len({classify("GET", "/shop/category/%s/page/2" % s)[2] for s in
+            ("7", "desks-7", "office-chairs-and-desks-7", "a1b2c3d4e5f6")}) == 1,
+       classify("GET", "/shop/category/office-chairs-and-desks-7/page/2"))
     ck("5xx counted on the right family", p.fam["website"].errors == 1, p.fam["website"].errors)
+    ck("a 5xx is a failed call, with its cause", p.fam["website"].fails == 1 and p.fam["website"].fc == {"HTTP 5xx": 1},
+       (p.fam["website"].fails, p.fam["website"].fc))
     ck("dotfile probe separated from 'other'", "probe" in p.fam and "other" not in p.fam, sorted(p.fam))
     ck("untimed asset line contributes 0 s", p.fam["assets"].total == 0.0, p.fam["assets"].total)
     ck("login paired to its client ip",

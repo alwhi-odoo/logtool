@@ -36,8 +36,9 @@ Standard library only (SRS C-1). Each module imports only from the ones above it
 | `logio.py` | Reading log files: plain / .gz / .bz2 (`opener`), one byte range of a plain file (`_lines`), line numbers (`_numbered_lines`). |
 | `facts.py` | What grouping collapses (client IP, session, URL, user id, records, cron id ...): `_fact`; fact filters: `_facts_ok`; the fields a domain can test: `request_fields`, `job_fields`, `issue_fields`. |
 | `classify.py` | A request → (type, app, operation): `classify`. A non-request line → event family. |
-| `jobs.py` | Cron jobs, automation rules, module loading (`classify_job`); cron runs whose worker was killed (`pair_cron_kills`). |
+| `jobs.py` | Cron jobs, automation rules, module loading, shutdowns (`classify_job`); cron runs whose worker was killed (`pair_cron_kills`). |
 | `bucket.py` | `Bucket`: the numbers of one operation. `PackedHist`: its per-minute data, packed. |
+| `workers.py` | `Load`: the whole server's work per minute (busy seconds, peak calls in flight, workers) and per worker; the server's own events (`server_event`: restarts, registry loads, workers killed or recycled). |
 | `report.py` | The text report (`write_report`), the table rows (`as_rows`), the bottleneck `verdict`. |
 | `domain.py` | The filter domain: fields, operators, validation, prefix list ↔ tree (`dom_tree`). |
 | `domain_eval.py` | A domain evaluated on one occurrence (`dom_compile`). |
@@ -65,14 +66,16 @@ Each module imports only from the ones above it. Importing the package registers
 | `results.py` | A merged `Profile` as JSON: totals, tables, facts, issues, timelines. |
 | `durations.py` | The call-duration histogram. |
 | `analysis.py` | `analyze()` (the answer to `/api/analyze`), the focused `timeline()`. |
-| `details.py` | The details popup of one row. |
+| `details.py` | The details popup of one row; what each client IP did (`clients`, the *Filter by IP* statistic). |
 | `slowq_detail.py` | One slow query's form, what ran meanwhile. |
+| `workers.py` | The workers' chart: the whole server's workers, minute by minute, and over a short span every call they ran; with `cron`, the cron runs alone, by database; every database's cron runs per day (`cron_days`). |
 | `scrub.py` | Blanking and pseudonymizing for the exports. |
 | `export_json.py`, `export_html.py`, `export_text.py` | The three exports. |
 | `reqargs.py` | The arguments of an analysis request: interval, fact filters, domain, pins. |
 | `domain_state.py` | A domain (text) → the app's filter state. |
 | `server.py` | The Flask `app` object, the request guard, the page. |
 | `routes_files.py`, `routes_analysis.py`, `routes_lines.py`, `routes_export.py` | The routes, by subject. |
+| `routes_live.py` | Live mode: one log of this machine watched as it grows, what was appended parsed into new chunks (`api_live_poll`). |
 | `cli.py` | The `logtool` command line. |
 
 ## `logtool/static/`: the page
@@ -85,17 +88,21 @@ in the order `index.html` lists them (its `scripts` list), which is the order of
 |---|---|
 | `core.js` | `state` (everything the page remembers), `$` / `esc` / `store`, the number and time formats, the table columns (`COLS`), the tooltip, the busy indicator. |
 | `api.js` | `api()` (in an Export HTML page, `snapApi`: the answers built into it), the file list (`refresh`, `upload`, `unload`, `resetAll`), `analyzeNow`, the export downloads (`exportAs`, `exportHtml`). |
-| `selection.js` | The filter row: files, databases, the time interval, the histogram's timezone, the notice line, the database to read, the scan of a file for its database names. |
-| `stats.js` | `renderAll` (every panel redrawn from `state.data`), the statistics cards, the *Request time* popup. |
+| `selection.js` | The filter row: files, databases (and the box that searches them), the time interval, the histogram's timezone, the notice line, the database to read. |
+| `stats.js` | `renderAll` (every panel redrawn from `state.data`), the statistics cards (*Filter by IP*: `ipCard`, its list `openIps`), the *Request time* popup. |
 | `filter_editor.js` | The *Filter* card, the view settings as the server reads and writes them (`viewState`, `applyView`), the domain popup. |
 | `histogram.js` | The requests-over-time chart: series, bucket sizes, drawing (`renderHist`), focus, the clicks that set the time interval. |
-| `tables.js` | The operations / apps / types table (`renderTable`), its totals, the selected items, the errors and warnings (`renderIssues`). |
+| `tables.js` | The operations / apps / types table (`renderTable`), its totals, the slow queries table (`renderSqPanel`, in the Slow queries form), an app's / type's operations in its form (`formOpsTable`), the selected items, the errors and warnings (`renderIssues`), and the click-to-sort of every other table (`table.static`: `sortStatic`). |
 | `chart_items.js` | Chart items: search tags, pinned errors and slow queries, the *Chart items & series* menu; a click on a table row. |
-| `slowq.js` | Slow queries: their table, SQL laid out and highlighted (`sqlHtml`), the form of one (`openSlowq`). |
-| `rawlines.js` | The raw log lines of the open form: occurrences, the lines around one. |
+| `slowq.js` | Slow queries: their table, SQL laid out and highlighted (`sqlHtml`), the form of one (`openSlowq`), the Slow queries form with its table (`openSqList`). |
+| `rawlines.js` | The raw log lines of the open form: occurrences, the lines around one, colored like lnav (`hlLine`). |
 | `form.js` | The full-screen form every details popup opens in: tabs, Back, Escape (`showForm`, `closeModal`). |
 | `facts.js` | Item filters (`toggleFact`, their popup, one client IP) and the tables of what grouping collapsed (`factsSection`). |
-| `details.js` | The details popups: one warning / error (`openIssue`), one operation / app / type (`openDetail`), duration histograms. |
+| `details.js` | The details popups: one warning / error (`openIssue`), one operation / app / type (`openDetail`), the calls over time (`freqHist`), duration histograms and their range picks (`durHist`, `pickDur`). |
+| `compare.js` | Comparing two time intervals: B (`state.cmp`, `setCompare`), the A \| B \| Δ selector (`showing`, `onSide`), the change from A to B in the statistics and tables (`dTxt`, `renderDelta*`). |
+| `compare_form.js` | The forms while the change is shown: `openDetailDelta`, `openIssueDelta`, durations of A and B overlaid (`dDurHist`), raw lines of A or B. |
+| `workers.js` | The whole server's workers' chart (`renderWorkers`, the Workers tab of the Server events form: one row per worker, every call over a short span; the Cron workers tab: the same for cron runs, colored by database), the Server events statistic (`eventsCard`) and form (`openEvList`; its table `renderEventsPanel`: one row per kind; `openEvKind`, its form; `openEvent`, one event's). |
+| `live.js` | Live mode: the *Live log* button, the polling (`livePoll`), `isLive`, the window (`setLiveSpan`, `liveInterval`: the last minutes as the time interval and the chart's focus), the pause while raw lines are shown (`liveWake`). |
 | `events.js` | Loaded last: every click / input / change / drag-and-drop handler, then the start of the page. |
 
 A function body may call anything in any script (it runs after all of them loaded). Code that runs while a script
@@ -181,5 +188,7 @@ A case is a function decorated with `@case` that takes `c`, a Flask test client 
 | `test_chunks.py` | chunks and intervals against a straight parse, scanners against the parser |
 | `test_exports.py` | the three exports |
 | `test_slowq.py` | slow-query logs |
+| `test_failures.py` | failed calls: what counts, where they show, the `failed` field |
+| `test_workers.py` | the whole server's workers and events: peak, busy time, worker count, the workers' chart, export scrubbing |
 | `test_cli.py` | the command lines |
 | `test_layout.py` | the rules above |

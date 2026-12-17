@@ -1,4 +1,5 @@
-"""Background work that is logged as messages instead of access lines: cron jobs, automation rules, module loading.
+"""Background work that is logged as messages instead of access lines: cron jobs, automation rules, module loading,
+shutdowns.
 
 `classify_job()` reads a timed message of any supported Odoo version; the `cron_*` helpers pair a cron run whose
 worker was killed at its time limit with the kill line (within one parsed piece, or across pieces: chunks, files).
@@ -34,8 +35,10 @@ AUTO_END = re.compile(r"^Time-based automation rule `(?P<name>.*)` done\.")
 # module loading: "762 modules loaded in 7.38s, 0 queries (+0 extra)" is logged by every version;
 # "Module sale loaded in 1.20s, 2400 queries" only exists at DEBUG level and is not used (it would double count).
 MODULES_LOADED = re.compile(r"^(?P<n>\d+) modules loaded in (?P<dur>[\d.]+)s, (?P<nq>\d+) queries")
-JOB_KINDS = ("cron", "automation", "module-load")
-JOB_LOGGERS = ("ir_cron", "base_automation", "modules.loading")
+# shutdown: "Initiating shutdown" (odoo.service.server, every version), with no duration
+SHUTDOWN = "Initiating shutdown"
+JOB_KINDS = ("cron", "automation", "module-load", "shutdown")
+JOB_LOGGERS = ("ir_cron", "base_automation", "modules.loading", "service.server")
 # a cron run whose worker is killed never logs its end: the main process logs (with no database)
 #   WorkerCron (1234) timeout after 900s
 # and the run is the one that worker started last ("Job 'Name' (8) starting", 17.0: "Starting job `Name`.");
@@ -45,6 +48,10 @@ CRON_START_17 = re.compile(r"^Starting job `(?P<name>.*)`\.\s*$")
 CRON_KILLED = re.compile(r"^WorkerCron \((?P<pid>\d+)\) timeout after (?P<limit>\d+)s")
 CRON_KILLED_LOGGER = "odoo.service.server"
 CRON_KILLED_STATUS = "killed (timeout)"
+# Odoo.sh's supervisor (logger "odoo.sh", process 0) when the kernel killed a worker, most often at its memory limit:
+#   Worker process (pid=438023) was killed by signal 9 (most likely hit a memory limit, ...)
+CRON_KILLED_SH = re.compile(r"^Worker process \(pid=(?P<pid>\d+)\) was killed by signal (?P<sig>\d+)")
+CRON_KILLED_SH_LOGGER = "odoo.sh"
 
 
 def _app_from_label(name):
@@ -60,15 +67,21 @@ def cron_start(msg):
 
 
 def cron_killed_pid(logger, msg):
-    """The worker of a "WorkerCron (pid) timeout after Ns" line, else None."""
-    m = CRON_KILLED.match(msg) if logger == CRON_KILLED_LOGGER else None
+    """The worker of a "WorkerCron (pid) timeout after Ns" line, or of Odoo.sh's "Worker process (pid=N) was killed
+    by signal S" (any worker: a cron run is only booked when that worker had one running), else None."""
+    m = CRON_KILLED.match(msg) if logger == CRON_KILLED_LOGGER else \
+        CRON_KILLED_SH.match(msg) if logger == CRON_KILLED_SH_LOGGER else None
     return m.group("pid") if m else None
 
 
-def cron_killed_job(name, cid, seconds):
-    """classify_job()'s answer for the run of cron `name` whose worker was killed after `seconds`."""
-    facts = ([("cron id", cid)] if cid else []) + [("status", CRON_KILLED_STATUS)]
-    return "cron", _app_from_label(name), "cron: %s" % name, seconds, 0, "cron killed (worker timeout)", facts
+def cron_killed_job(name, cid, seconds, kill=""):
+    """classify_job()'s answer for the run of cron `name` whose worker was killed after `seconds`. kill: the kill's
+    line: a signal (Odoo.sh) gives the status "killed (signal N)", Odoo's own timeout CRON_KILLED_STATUS."""
+    sig = re.search(r"killed by signal (\d+)", kill)
+    status = "killed (signal %s)" % sig.group(1) if sig else CRON_KILLED_STATUS
+    facts = ([("cron id", cid)] if cid else []) + [("status", status)]
+    return "cron", _app_from_label(name), "cron: %s" % name, seconds, 0, \
+        "cron killed (signal)" if sig else "cron killed (worker timeout)", facts
 
 
 def cron_marks(prof):
@@ -111,13 +124,16 @@ def pair_cron_kills(pieces):
     return out
 
 
-def book_cron_kills(runs, part):
+def book_cron_kills(runs, part, load=None):
     """Count killed runs found outside the parse (see pair_cron_kills) as the parser counts the ones it pairs
-    itself: `part(database)` is the Profile each goes to (its arguments' filters apply). What the worker logged
-    while it ran is not claimed: those lines were counted with their own piece."""
+    itself: `part(database)` is the Profile each goes to (its arguments' filters apply), and the whole server's
+    `load` (workers.Load) when given. What the worker logged while it ran is not claimed: those lines were
+    counted with their own piece."""
     for w, db, name, cid, t0, t, raw, stamp in runs:
         tgt = part(db)
-        job = cron_killed_job(name, cid, max(0.0, t - t0))
+        job = cron_killed_job(name, cid, max(0.0, t - t0), raw)
+        if load is not None:
+            load.cron_run(w, t, job[3], db)
         tgt.formats[job[5]] += 1
         tgt._job(job[:5], int(t // 60), w, t, None, None, raw, stamp, job[6])
 
@@ -146,4 +162,6 @@ def classify_job(logger, msg):
         if m:
             return ("module-load", "base", "load modules", float(m.group("dur")), int(m.group("nq")), "modules loaded",
                     [("modules", m.group("n"))])
+    elif logger.endswith("service.server") and msg.startswith(SHUTDOWN):
+        return "shutdown", "base", "server shutdown", 0.0, 0, "shutdown", []
     return None

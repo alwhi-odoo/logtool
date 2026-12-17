@@ -64,7 +64,7 @@ def _filter_parse(files, flt):
     """Parse files again with a filter -- all in one profile_files() call, so their chunks share the worker
     pool -- and keep the result (dropping the last filter's first). Returns their chunks, in order. LOCK is only
     taken for the cache, never while waiting for another lock, so this cannot deadlock with LOCK holders."""
-    out, todo = {}, []
+    out, todo, spans = {}, [], {}
     with LOCK:
         gen = state.ONLY_GEN
         for f in files:
@@ -78,9 +78,11 @@ def _filter_parse(files, flt):
             for k in [k for k in SLICES if k[0] == f["id"] and k[3] is not None]:
                 del SLICES[k]
             todo.append((f["id"], f["path"]))
+            if f.get("live") and CHUNKS.get(f["id"]):   # a watched log: as far as its last look read, not on into
+                spans[f["path"]] = (0, CHUNKS[f["id"]][-1].end)   # a line still being written
     if todo:
         chunks = {}
-        olp.profile_files(_args(flt[1]), list(dict.fromkeys(p for _, p in todo)), chunks=chunks)   # the long part
+        olp.profile_files(_args(flt[1]), list(dict.fromkeys(p for _, p in todo)), spans=spans, chunks=chunks)   # the long part
         with LOCK:
             if gen != state.ONLY_GEN:                     # "only read database" changed meanwhile: this parse is stale
                 raise NoData("the database to read changed while the filter was applied: try again")
@@ -149,35 +151,62 @@ def _merge(pieces, exclude_db, runs=(), flt=NOFILT):
     _cron_pairs; counted with filter `flt`, like the pieces were). It is cached and only read from then on, so
     what it holds per minute is packed (see olp.PackedHist) once merged."""
     merged = olp.Profile(_args())
-    kids = []
+    kids, load = [], olp.Load()
     for parts in pieces:
         for db, child in parts.items():
+            if child.load is not None:                  # the whole server's: every database counts (see olp.Load)
+                load.merge(child.load)
             if db not in exclude_db:
                 merged.merge(child, heavy=False)        # the rest on first need (see _heavy)
-                kids.append(child)
-    runs = [r for r in runs if r[1] not in exclude_db]
+                kids.append((db, child))
+    every, runs = runs, [r for r in runs if r[1] not in exclude_db]
     if runs:
         child = olp.Profile(_args(flt[1]))
         olp.book_cron_kills(runs, lambda db: child)
         olp._pack(child)
         merged.merge(child, heavy=False)
-        kids.append(child)
+        kids.append((None, child))
     merged.finalize()
     olp._pack(merged)
+    merged.load = olp.resolve_kills(load)         # kills whose request began in an earlier piece: its lines from there
     merged._kids = kids
+    merged._runs = runs
+    merged._every_run = every                     # the workers panel counts every database's (see _heavy)
+    merged._loads = [child.load for parts in pieces for child in parts.values() if child.load is not None]
     return merged
 
 
 def _heavy(prof):
     """A merged profile with what only an item's details and the export read merged in too (op_facts, op_logged,
-    src, clients): done once, on first need, so analyses and time intervals never pay for it."""
+    src, clients), and the cron runs of each database per day (cron_dbs: {db: {day: [runs, failed]}}, days counted
+    from the epoch on the log's clock; the cron workers panel):
+    done once, on first need, so analyses and time intervals never pay for it."""
     with LOCK:
         kids = getattr(prof, "_kids", None)
         if kids:
-            for child in kids:
+            dbs = {}
+            for db, child in kids:
                 prof.merge_heavy(child)
+                if db is not None:
+                    for det, b in child.det.items():
+                        if det.startswith("cron: "):
+                            days = dbs.setdefault(db, {})
+                            for m, e in b.hist.items():
+                                days.setdefault(m // 1440, [0, 0])[0] += e[0]
+                            for m, n in (b.fh or {}).items():
+                                days.setdefault(m // 1440, [0, 0])[1] += n
+            for r in prof._runs:                         # killed runs paired across pieces (see _cron_pairs): failed
+                d = dbs.setdefault(r[1], {}).setdefault(int(r[5] // 86400), [0, 0])
+                d[0] += 1
+                d[1] += 1
+            prof.cron_dbs = dbs
             prof.clients = {c: olp.PackedHist(h, 2) for c, h in prof.clients.items()}
             prof._kids = None
+            for part in prof._loads:                     # per worker: only the workers panel reads it
+                prof.load.merge_work(part)
+            for w, db, name, cid, t0, t, raw, stamp in prof._every_run:   # killed runs paired across pieces
+                prof.load.cron_run(w, t, max(0.0, t - t0), db)
+            prof._loads = None
     return prof
 
 

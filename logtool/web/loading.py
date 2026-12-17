@@ -191,7 +191,7 @@ def _load_batch(files):
 
 def _file_json(f):
     return {"id": f["id"], "name": f["name"], "size": f["size"], "problem": f.get("problem"),
-            "kind": f.get("kind", "log")}
+            "kind": f.get("kind", "log"), "live": bool(f.get("live"))}
 
 
 def _add_file(path, name, owned):

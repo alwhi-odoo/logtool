@@ -30,7 +30,7 @@ A domain is a condition checked against every **occurrence** in the loaded logs.
 | kind      | one occurrence is…                                                           |
 |-----------|------------------------------------------------------------------------------|
 | `request` | one HTTP access line (werkzeug / `odoo.http.server`)                         |
-| `job`     | one run of a cron job, an automation rule, or a module loading               |
+| `job`     | one run of a cron job, an automation rule, a module loading, or a shutdown   |
 | `issue`   | one `WARNING`, `ERROR` or `CRITICAL` log line, with its traceback            |
 | `slow_query` | one query of a PostgreSQL slow-query log (`pg_slow_queries.log`)          |
 
@@ -76,7 +76,7 @@ The same domain, relying on the implicit AND:
 
 ## 3. Fields
 
-### 3.1 Selection fields: `file`, `database`, `time`, `ip`
+### 3.1 Selection fields: `file`, `database`, `time`, `compare`, `ip`, `event`, `kill_last`, `sq_table`
 
 These choose which log lines are read at all. **They may only appear as top-level terms joined with AND**,
 never inside `"|"` or `"!"`; the editor rejects that.
@@ -86,13 +86,20 @@ never inside `"|"` or `"!"`; the editor rejects that.
 | `file`     | the name of a loaded log file, as shown in the Files box           | `=`, `!=`, `in`, `not in`                   |
 | `database` | a database name as shown in the Databases box; `false` = the lines with no database | `=`, `!=`, `in`, `not in`      |
 | `time`     | `"YYYY-MM-DD HH:MM:SS"` (seconds optional), in the log's own clock (UTC as logged) | `>=`, `>`, `<`, `<=`         |
+| `compare`  | a second time interval (B) to compare with the `time` interval (A), written like `time` | `>=`, `>`, `<`, `<=`    |
 | `ip`       | a client address: the whole report is narrowed to that client      | `=`, `in`                                   |
+| `event`    | the server events selected (listed in the workers' chart, marked on the charts): `["YYYY-MM-DD HH:MM:SS", kind, worker]` with `=`, or a list of them with `in`. They filter nothing and leave the time interval alone | `=`, `in` |
+| `sq_table` | the slow queries kept: those whose SQL reads or writes this table (`""`: those naming none), or any of a list of them with `in`. The filter of the *slow queries total* page: it narrows the slow-query rows, the total and the slow queries the histogram plots | `=`, `in` |
+| `kill_last` | the workers killed kept: those whose worker's last logged line is this — its operation for an access or job line (`"call_kw sale.order.read"`), else `"logger: message template"` (numbers as `#`), `""` for none — or a list of them with `in`. The item filter of the *workers killed total* form: it narrows the server events (table, workers' chart, markers), nothing else | `=`, `in` |
 
 * `in` / `=` keep only the listed files or databases. `not in` / `!=` leave out the listed ones.
 * Naming a file or database that is not loaded is an error with `in` / `=`. With `not in` / `!=` it is ignored.
 * A domain may not leave out every file, or every database of the selected files.
 * The time interval is from the latest lower bound (`>=` / `>`) to the earliest upper bound (`<` / `<=`).
   Giving only one bound is fine. `["time", "<", "2026-09-02 00:00:00"]` ends just before midnight.
+* `compare` needs both bounds, and a `time` interval to compare with: the page then shows the change from the
+  earlier interval (A) to the later one (B), see *Comparing two intervals* in the README. It filters nothing:
+  every other condition applies to both intervals alike.
 * `ip` keeps only the requests from the listed addresses and the warnings and errors logged during them. It drops
   every job (cron jobs, automation rules and module loading have no client), every warning that no request
   claims and every slow query. Several `ip` terms keep only the addresses they all name.
@@ -106,9 +113,9 @@ A term on a field that the occurrence's kind does not have is **not applicable**
 | field         | kinds          | type   | meaning                                                                               |
 |---------------|----------------|--------|---------------------------------------------------------------------------------------|
 | `kind`        | all            | text   | `"request"`, `"job"`, `"issue"` or `"slow_query"`                                     |
-| `operation`   | request, job   | text   | the operation, exactly as in the operations table (`call_kw sale.order.web_read`, `/shop/<slug>`, `cron: Mail: Email Queue Manager`) |
+| `operation`   | request, job   | text   | the operation, exactly as in the operations table (`call_kw sale.order.web_read`, `/shop/<*>`, `cron: Mail: Email Queue Manager`) |
 | `app`         | request, job   | text   | the app column (`sale`, `stock`, `web`, `base`, …)                                    |
-| `type`        | request, job   | text   | the type column (`ui.read`, `ui.write`, `ui.action`, `api.method`, `assets`, `report`, `cron`, `automation`, `module-load`, …) |
+| `type`        | request, job   | text   | the type column (`ui.read`, `ui.write`, `ui.action`, `api.method`, `assets`, `report`, `cron`, `automation`, `module-load`, `shutdown`, …) |
 | `duration`    | request, job, slow_query | number | seconds: SQL + Python for a request, the logged duration for a job, how long a slow query ran |
 | `sql`         | slow_query     | text   | the SQL of a slow query, exactly as logged (`["sql", "ilike", "%res_partner%"]`)      |
 | `sql_s`       | request        | number | seconds inside PostgreSQL                                                             |
@@ -123,11 +130,13 @@ A term on a field that the occurrence's kind does not have is **not applicable**
 | `logged records` | request, job | text  | records named in the lines logged while it ran, written `model(id)` (several possible). See section 3.3 |
 | `duration ms` | request, job   | text   | a span of `duration` in milliseconds, written `"lo-hi"` (`lo` included, `hi` not) or `"lo-"` (no upper bound): `"100-150"`, `"5000-"`. Takes `=`, `!=`, `in`, `not in`; with several spans, any of them. The *Histogram* tab's bars are such spans |
 | `cron id`     | job            | text   | the cron job's id (`"8"`)                                                             |
-| `status`      | job            | text   | how a cron run ended (`fully done`, `failed`, `killed (timeout)`, …)                    |
+| `status`      | job            | text   | how a cron run ended (`fully done`, `failed`, `killed (timeout)`, `killed (signal 9)`, …)                    |
 | `remaining`   | job            | text   | how many records a cron run left for later (`"0"`)                                    |
 | `rule id`     | job            | text   | an automation rule's id (`"12"`)                                                      |
 | `records processed` | job      | text   | the records an automation rule run processed, written `done/total` (`"3/3"`)          |
 | `modules`     | job            | text   | how many modules a module loading loaded (`"762"`)                                    |
+| `failed`      | request, job   | bool   | `true` when it failed: an HTTP 5xx, a 4xx other than 404, an `ERROR` / `CRITICAL` logged while it ran (section 3.3), or a cron / automation run that ended `failed` or was killed |
+| `failure`     | request, job   | text   | why it failed (several possible): `HTTP 5xx`, `HTTP 4xx`, `ERROR logged`, `failed`, `killed (timeout)`; `false` when it did not |
 | `level`       | issue          | text   | `WARNING`, `ERROR` or `CRITICAL`                                                      |
 | `logger`      | issue          | text   | the logger (`odoo.models`, `odoo.http`, `odoo.addons.sale.models.sale_order`)         |
 | `message`     | issue          | text   | the message *template*: numbers replaced by `#`, exactly as in the errors table (`Order # could not be confirmed by user #`) |
@@ -228,7 +237,7 @@ works just as well, but the logs are re-read when it changes (about a second per
 | UI action                                         | domain shape |
 |---------------------------------------------------|--------------|
 | click a file off in the Files box                 | `["file", "not in", ["other.log"]]` |
-| click a database off                              | `["database", "not in", ["other_db", false]]` |
+| click a database off                              | `["database", "in", ["my_db"]]` (the databases kept: `=` for one) |
 | select a time interval (histogram / top bar)      | `["time", ">=", "2026-09-01 08:00:00"], ["time", "<", "2026-09-01 09:00:00"]` |
 | *only this IP* in a client IP table               | `["ip", "in", ["10.0.0.7"]]` |
 | item filter on an operation (click values in its details) | `"\|", ["operation", "!=", "call_kw sale.order.web_read"], ["client IP", "in", ["10.0.0.7", "10.0.0.1"]]` |
@@ -264,28 +273,31 @@ inside `"|"` or `"!"`. Any setting that is left out takes the default shown.
 
 | setting                 | value                                                                                | default |
 |-------------------------|--------------------------------------------------------------------------------------|---------|
-| `chart.item`            | one histogram item: an object with **one** of `"operation"`, `"app"`, `"type"`, `"search"` (free text, matched against type, app and operation), `"issue"` (`[level, logger, message template]`) or `"slow_query"` (the id of a slow query's shape: the runs of one query, whatever its values), plus `"bars"` and `"lines"`: lists of series | no items |
+| `chart.item`            | one histogram item: an object with **one** of `"operation"`, `"app"`, `"type"`, `"search"` (free text, matched against type, app and operation), `"issue"` (`[level, logger, message template]`) or `"slow_query"` (the id of a slow query's shape: the runs of one query, whatever its values; `"*"`: every slow query, those `sq_table` keeps), plus `"bars"` and `"lines"`: lists of series | no items |
 | `chart.total`           | `{"bars": [series], "lines": [series]}` for the always-present **total** item          | `{"bars": ["requests"], "lines": ["avg_ms"]}` when there are no items; `{"bars": [], "lines": []}` when there are |
 | `chart.bucket`          | bucket size in minutes: `1`, `2`, `5`, `10`, `15`, `30`, `60`, `120`, `180`, `360`, `720`, `1440`, `10080`, or `"auto"` | `"auto"` |
 | `chart.fit`             | `true`: squeeze every bucket into the panel; `false`: readable bars, horizontal scroll  | `true` |
 | `chart.focus`           | `["chart.focus", ">=", "…"], ["chart.focus", "<", "…"]`: focus mode on that span (both bounds required) | not focused |
+| `chart.markers`         | what the histogram marks: a list of the server events `"restart"`, `"modules"` (registry loaded), `"kill"`, `"recycle"`, `"dump"` (stack dumps), and `"down"` (bands when the server or its database was down) | `[]` |
 | `chart.timezone`        | an IANA timezone for the histogram's labels: `"UTC"`, `"Europe/Brussels"`, …           | `"UTC"` |
-| `table.group`           | `"operation"`, `"app"`, `"type"` or `"slow_query"`                                    | `"operation"` |
+| `table.group`           | `"operation"`, `"app"` or `"type"` (the slow queries and the server events have their own panels) | `"operation"` |
 | `table.search`          | the text in the table's search box                                                     | `""` |
 | `table.sort`            | `[column, "asc" \| "desc"]`                                                           | `["total_s", "desc"]` |
-| `table.hidden_columns`  | list of hidden columns                                                                 | `["pct_sql_within_op", "pct_python_within_op", "http_5xx", "bottleneck"]` |
+| `table.hidden_columns`  | list of hidden columns                                                                 | `["http_5xx", "bottleneck", "type", "sql_s", "python_s", "fails", "ms_sql_per_query"]` |
 | `errors.level`          | `"all"`, `"errors"` or `"warnings"`                                                   | `"all"` |
 | `errors.search`         | the text in the errors table's search box                                              | `""` |
-| `panels.hidden`         | list of collapsed panels among `"chart"`, `"table"`, `"selected"`, `"errors"`          | `[]` |
+| `panels.hidden`         | list of collapsed panels among `"chart"`, `"table"`, `"selected"`, `"errors"`; `"workers"`, `"slow_queries"` and `"events"` (now forms of *General Info*) are still read, and ignored | `[]` |
 
 **Series names**, for `bars` and `lines`: `requests`, `avg_ms`, `avg_ms.py`, `avg_ms.sql`, `total_ms`,
-`total_ms.py`, `total_ms.sql`. `avg_ms` is the average ms per request (Python + SQL + jobs); `.py` and `.sql` are
-its parts. `total_ms` is the summed time of the bucket. An `issue` item only has `requests` (its occurrences); a
-`slow_query` item has `requests`, `avg_ms` and `total_ms` (its time is not split into Python and SQL). An item
+`total_ms.py`, `total_ms.sql`, `fails`. `avg_ms` is the average ms per request (Python + SQL + jobs);
+`.py` and `.sql` are its parts. `total_ms` is the summed time of the bucket. `fails` counts the failed calls of the
+bucket (see `failed`). An `issue` item only has `requests` (its
+occurrences); a `slow_query` item has `requests`, `avg_ms` and `total_ms` (its time is not split into Python and
+SQL, and it cannot fail). An item
 written without `bars` / `lines` gets bars of `requests` and a line of `avg_ms` (an issue or a slow query: bars only).
 
 **Columns**, for `table.sort` and `table.hidden_columns`: `type`, `app`, `total_s`, `pct_of_total_time`,
-`sql_s`, `pct_sql_within_op`, `python_s`, `pct_python_within_op`, `calls`, `avg_ms`, `p95_s`, `max_s`,
+`sql_s`, `pct_sql_within_op`, `python_s`, `pct_python_within_op`, `calls`, `fails`, `fail_pct`, `avg_ms`, `p95_s`, `max_s`,
 `queries_per_call`, `ms_sql_per_query`, `http_5xx`, `bottleneck`. `table.sort` also accepts `operation`, the
 first column.
 
@@ -353,6 +365,18 @@ What user 7 did, as far as the lines logged during each request name them:
 ["|", ["kind", "!=", "request"], ["logged user id", "=", "7"]]
 ```
 
+Every failed request and job (the warnings stay):
+
+```json
+[["failed", "=", true]]
+```
+
+The requests and jobs during which an ERROR was logged (Odoo answers a failed RPC call with HTTP 200, so their status does not tell):
+
+```json
+[["kind", "!=", "issue"], ["failure", "=", "ERROR logged"]]
+```
+
 A cron job's failed runs only:
 
 ```json
@@ -385,7 +409,7 @@ log; a `not in` naming something that is not loaded is ignored.
 ```json
 [
     ["file", "not in", ["odoo.log.2026-09-30.gz"]],
-    ["database", "not in", [false]],
+    ["database", "in", ["my_db"]],
     ["time", ">=", "2026-09-01 06:00:00"],
     ["time", "<", "2026-09-01 18:00:00"],
     ["operation", "not in", ["content (attachment)"]],

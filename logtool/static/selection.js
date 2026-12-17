@@ -1,7 +1,7 @@
 "use strict";
 
-/* The filter row: files, databases, the time interval, the histogram's timezone, the notice line, the
- * database to read (only_db) and the scan of a file for its database names.
+/* The filter row: files, databases (and the box that searches them), the time interval, the histogram's timezone,
+ * the notice line, the database to read (only_db).
  * One of the page's scripts: templates/index.html lists them in load order (see ARCHITECTURE.md). */
 
 /* ---------------------------------------------------------------------- *
@@ -87,9 +87,19 @@ function renderTzUi() {
 
 let intervalTimer = null;
 function setInterval_(from, to) {                 // to exclusive; null / whole window clears
+    if (from != null && isLive()) return;         // live: the whole file, as it grows
     const w = state.data && state.data.window;
     state.interval = (from == null || (w && from <= w[0] && to >= w[1])) ? null : {from, to};
-    if (!state.interval) state.anchor = null;
+    if (!state.interval) {                        // no A: nothing to compare B with
+        state.anchor = null;
+        if (state.focus && state.focus.two) clearFocus();
+        state.cmp = state.cmpData = null;
+        state.cmpArm = false;
+    } else if (state.cmp) {                       // a new A: B stays, the earlier of the two is A
+        state.cmpData = null;
+        orderAB();
+        if (state.focus && state.focus.two) setFocus(focusTarget());
+    }
     renderTime();
     if (state.data && !state.hidden.hist) renderHist();   // show the selection at once; the numbers follow
     // scrubbing across several bars in a row should only ask the server for the last one, not every one
@@ -145,11 +155,12 @@ function renderExportTxt() {
     b.hidden = !state.data || state.data.imported;
     const many = dbs.filter(d => d[0] !== "-" && !state.excluded.has(d[0])).length > 1;
     b.disabled = many;
-    b.dataset.tip = many ? "Export text holds one database (and the lines without one): select only one database to export." : TXT_TIP;
+    b.dataset.tip = many ? "Export text holds one database (and the lines without one): select only one database to export." : TXT_TIP + cmpExportNote("text");
 }
 
 function renderDbs() {
     renderExportTxt();
+    if (!SNAP) renderOnlyDb();
     const box = $("#dbs"), dbs = state.data ? state.data.databases : [];
     if (!dbs.length) {
         box.innerHTML = `<span class="sub">${state.data && state.data.imported ? "Not saved in an imported summary."
@@ -157,27 +168,37 @@ function renderDbs() {
         $("#dbSub").textContent = "";
         return;
     }
-    box.innerHTML = dbs.map(([n, c]) => {
+    const q = dbQuery(), hits = q ? dbs.filter(([n]) => dbLabel(n).toLowerCase().includes(q)) : dbs;
+    box.innerHTML = (hits.length ? "" : `<span class="sub">No database matches “${esc(q)}”.</span>`) + hits.map(([n, c]) => {
         const off = state.excluded.has(n);
         return `<span class="pill${off ? " off" : ""}"><button class="pname" data-db="${esc(n)}" ` +
             `title="${esc(n === "-" ? "Log lines that carry no database name" : n)} · ${nf0.format(c)} log lines${SNAP ? "" : ` - click to ${off ? "include" : "exclude"}`}">${esc(dbLabel(n))}</button>` +
             `<span class="pn">${fCompact(c)}</span></span>`;
     }).join("");
     $("#dbSub").textContent = `${dbs.filter(d => !state.excluded.has(d[0])).length} of ${dbs.length} selected` +
-        (onlyDb ? ` · only ${onlyDb} read` : "");
+        (q ? ` · ${hits.length} matching` : "") + (onlyDb ? ` · only ${onlyDb} read` : "");
 }
+
+// what the box searches the database pills for: what is typed in it, not the database it reads (onlyDb) shown there
+const dbQuery = () => { const v = $("#onlyDb").value.trim(); return v === onlyDb ? "" : v.toLowerCase(); };
 
 /* ---------------------------------------------------------------------- *
  * only read one database: the server skips every other database's lines while parsing
  * ---------------------------------------------------------------------- */
 let onlyDb = "";                                  // what the server reads ("" = every database)
 
+// One box: before any log is loaded, the database to read (set on Enter or leaving the box); once logs are loaded,
+// a search of the database pills as you type, Enter reading only the database typed (the logs are read again)
+let onlyDbShown = null;                           // the onlyDb last written into the box: a search typed there stays
 function renderOnlyDb() {
-    const inp = $("#onlyDb");
-    if (document.activeElement !== inp) inp.value = onlyDb;
+    const inp = $("#onlyDb"), loaded = state.files.some(f => f.kind !== "summary");
+    if (onlyDbShown !== onlyDb || (!loaded && document.activeElement !== inp)) { inp.value = onlyDb; onlyDbShown = onlyDb; }
     inp.classList.toggle("on", !!onlyDb);
+    inp.placeholder = loaded ? "search databases…" : "every database";
     $("#onlyDbClear").hidden = !onlyDb;
-    renderDbScan();
+    $("#onlyDbLabel").dataset.tip = inp.dataset.tip = loaded
+        ? "<b>Search the databases</b><br>Shows only the databases whose name holds what you type. Press <b>Enter</b> to read only the database typed: the loaded logs are read again, every other database's lines skipped."
+        : "<b>Only read one database</b><br>Set it before adding big logs that hold many databases: the lines of every other database (and their tracebacks) are skipped as soon as their header is read, so loading is faster and uses less memory. Lines without a database are always read.";
 }
 
 async function setOnlyDb(name) {
@@ -193,7 +214,8 @@ async function setOnlyDb(name) {
             analyzeSeq++;
             clearTimeout(selTimer);
             clearTimeout(intervalTimer);
-            Object.assign(state, {data: null, dbInit: false, interval: null, anchor: null, rowsAll: null, rowsKey: null, focus: null, focusHist: null});
+            Object.assign(state, {data: null, dbInit: false, interval: null, anchor: null, rowsAll: null, rowsKey: null, focus: null, focusHist: null,
+                cmp: null, cmpData: null, cmpRows: null, cmpRowsKey: null, cmpArm: false});
             state.excluded.clear();
             focusSeq++;
             busy("focus");
@@ -208,93 +230,6 @@ async function setOnlyDb(name) {
     }
 }
 
-// Lists the databases of log files picked here, read in the browser (nothing is uploaded or parsed by the server):
-// the dbname column of Odoo's default header format, "%(asctime)s %(pid)s %(levelname)s %(dbname)s %(name)s: ...".
-const DB_HEAD = /^\d{4}-\d\d-\d\d[ T](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d[,.]?\d*[ \t]+\S+[ \t]+[A-Z]+[ \t]+(\S*[^\s:])[ \t]+[\w.\-]+:/gm;
-// ... and with anything in front of the timestamp (syslog, journald, docker): slower, so only for files where no line
-// starts with a timestamp
-const DB_HEAD_ANY = /^[^\n]*?\d{4}-\d\d-\d\d[ T](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d[,.]?\d*[ \t]+\S+[ \t]+[A-Z]+[ \t]+(\S*[^\s:])[ \t]+[\w.\-]+:/gm;
-const ANSI_RE = /\x1b\[[0-9;]*m/g;                // colored console logs: the server ignores these codes too
-const dbScan = {counts: null, names: "", skipped: [], seq: 0};
-
-async function scanDbs(fileList) {
-    const files = [...fileList];
-    if (!files.length) return;
-    const seq = ++dbScan.seq, counts = new Map(), skipped = [];
-    const total = files.reduce((n, f) => n + f.size, 0) || 1;
-    let read = 0, shown = -1;
-    const progress = () => {
-        const pct = Math.floor(100 * read / total);
-        if (pct !== shown) { shown = pct; busy("dbscan", `Finding databases… ${pct}%`); }
-    };
-    progress();
-    try {
-        for (const f of files) {
-            const lower = f.name.toLowerCase();
-            if (lower.endsWith(".bz2") || lower.endsWith(".json") || (lower.endsWith(".gz") && typeof DecompressionStream === "undefined")) {
-                skipped.push(f.name);
-                read += f.size;
-                continue;
-            }
-            let stream = f.stream().pipeThrough(new TransformStream({transform(c, out) { read += c.byteLength; out.enqueue(c); }}));
-            if (lower.endsWith(".gz")) stream = stream.pipeThrough(new DecompressionStream("gzip"));
-            const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
-            let tail = "", head = DB_HEAD, found = 0;
-            for (;;) {
-                const {value, done} = await reader.read();
-                if (seq !== dbScan.seq) { reader.cancel(); return; }     // another scan started
-                const text = done ? tail : tail + value;
-                const cut = done ? text.length : text.lastIndexOf("\n") + 1;   // whole lines only; the rest waits for the next piece
-                tail = text.slice(cut);
-                let piece = text.slice(0, cut);
-                if (piece.includes("\x1b")) piece = piece.replace(ANSI_RE, "");
-                let ms = [...piece.matchAll(head)];
-                if (!ms.length && !found && head === DB_HEAD && piece.trim()) {      // no line starts with a timestamp: prefixed lines?
-                    head = DB_HEAD_ANY;
-                    ms = [...piece.matchAll(head)];
-                }
-                for (const m of ms) {
-                    const db = m[1] === "None" || m[1] === "?" ? "-" : m[1];
-                    counts.set(db, (counts.get(db) || 0) + 1);
-                }
-                found += ms.length;
-                progress();
-                if (done) break;
-            }
-        }
-    } catch (e) {
-        if (seq === dbScan.seq) setNotice(`Could not read ${files.length > 1 ? "the files" : files[0].name}: ${e.message}`, true);
-        return;
-    } finally {
-        if (seq === dbScan.seq) busy("dbscan");
-    }
-    Object.assign(dbScan, {counts, skipped, names: files.map(f => f.name).join(", ")});
-    $("#dbScanFilter").value = "";
-    $("#dbScan").hidden = false;
-    renderDbScan();
-    $("#dbScanFilter").focus();
-}
-
-const DB_SCAN_MAX = 500;                          // pills shown at once; the search narrows the rest
-function renderDbScan() {
-    if (!dbScan.counts) return;
-    const q = $("#dbScanFilter").value.trim().toLowerCase();
-    const all = [...dbScan.counts].filter(([n]) => n !== "-").sort((a, b) => b[1] - a[1]);
-    const hits = q ? all.filter(([n]) => n.toLowerCase().includes(q)) : all;
-    const none = dbScan.counts.get("-") || 0;
-    const parts = [`${nf0.format(all.length)} database${all.length === 1 ? "" : "s"} in ${dbScan.names}`];
-    if (q) parts.push(`${nf0.format(hits.length)} matching`);
-    if (hits.length > DB_SCAN_MAX) parts.push(`showing the ${DB_SCAN_MAX} busiest`);
-    if (none) parts.push(`${fCompact(none)} lines without a database (always read)`);
-    if (dbScan.skipped.length) parts.push(`not readable here: ${dbScan.skipped.join(", ")}`);
-    $("#dbScanSub").textContent = parts.join(" · ");
-    $("#dbScanList").innerHTML = hits.length ? hits.slice(0, DB_SCAN_MAX).map(([n, c]) =>
-        `<span class="pill${n === onlyDb ? " cur" : ""}"><button class="pname" data-only-db="${esc(n)}" ` +
-        `title="${esc(n)} · ${nf0.format(c)} log lines - click to read only this database">${esc(n)}</button>` +
-        `<span class="pn">${fCompact(c)}</span></span>`).join("")
-        : `<span class="sub">${all.length ? "No database matches." : "No database names found (Odoo's default log line format is expected)."}</span>`;
-}
-
 function timeError(msg) {
     setNotice(msg, true);
 }
@@ -303,9 +238,9 @@ function renderTime() {
     renderTzUi();
     if (state.data && state.data.hist) renderHistTools();         // the focus button follows the interval
     const d = state.data, w = d && d.window, iv = state.interval;
-    $("#clearHist").hidden = !iv;
+    $("#clearHist").hidden = !iv || isLive();                    // live: the window buttons instead
     const top = $("#topInterval");
-    top.hidden = !w;
+    top.hidden = !w || isLive();                                   // live: no time interval
     if (!w) return;
     const a = iv ? iv.from : w[0], b = iv ? iv.to : w[1];
     $("#tFrom").value = fTs(a);
@@ -314,4 +249,5 @@ function renderTime() {
     tag.textContent = iv ? `filtered · ${fDur(b - a)} of ${fDur(w[1] - w[0])}` : `whole selection · ${fDur(w[1] - w[0])}`;
     tag.classList.toggle("on", !!iv);
     $("#clearTop").hidden = !iv;
+    renderCmpTop();
 }

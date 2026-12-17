@@ -14,9 +14,10 @@ function snapApi(url) {
     // file:///C:/..., which would turn "/api/analyze" into "/C:/api/analyze"
     const [path, query] = url.split("?"), q = new URLSearchParams(query);
     const key = path === "/api/issue_detail" ? ["issue", q.get("level"), q.get("logger"), q.get("msg")] : path === "/api/slowq" ? ["slowq", q.get("id")] : [q.get("by"), q.get("name")];
-    if (path === "/api/analyze") return structuredClone(SNAP.analyze);
+    const b = SNAP.cmp && (SNAP.cmp.analyze.interval || SNAP.cmp.analyze.window), src = b && q.get("from") === String(b[0]) && q.get("to") === String(b[1]) ? SNAP.cmp : SNAP;   // B's answers
+    if (path === "/api/analyze") return structuredClone(src.analyze);
     if (path === "/api/timeline" && SNAP.focus) return structuredClone(SNAP.focus);
-    if (["/api/detail", "/api/issue_detail", "/api/slowq"].includes(path) && SNAP.details[key.join("\x1f")]) return SNAP.details[key.join("\x1f")];
+    if (["/api/detail", "/api/issue_detail", "/api/slowq"].includes(path) && src.details[key.join("\x1f")]) return src.details[key.join("\x1f")];
     throw new Error("not in this HTML export, which carries the details of the busiest rows of each table and of every cron, automation and module-loading operation only");
 }
 
@@ -30,6 +31,9 @@ async function api(url, opts) {
 
 async function refresh() {                       // files changed: reload the list, then analyze
     state.files = await api("/api/files");
+    workersCache = {};                           // what the forms fetched on their own: keyed by the selection only,
+    cronDaysCache = {};                          // which a file added or unloaded leaves as it was
+    ipKey = ipData = null;
     const ids = new Set(state.files.map(f => f.id));
     state.excludedFiles.forEach(i => ids.has(i) || state.excludedFiles.delete(i));
     if (state.excludedFiles.size >= state.files.length) state.excludedFiles.clear();
@@ -37,6 +41,7 @@ async function refresh() {                       // files changed: reload the li
         analyzeSeq++;
         busy("analyze");
         Object.assign(state, {data: null, dbInit: false, interval: null, anchor: null, rowsAll: null, rowsKey: null, focus: null, focusHist: null,
+            cmp: null, cmpData: null, cmpRows: null, cmpRowsKey: null, cmpArm: false,
             factFilters: [], extraDomain: null, ips: [], histTags: [], issueTags: [], sqTags: [], totalSeries: defaultSeries("total")});
         focusSeq++;
         busy("focus");
@@ -52,11 +57,12 @@ async function refresh() {                       // files changed: reload the li
 const fileProblems = () => state.files.filter(f => f.problem).map(f => `${f.name}: ${f.problem}`).join(" · ");
 let carryNotice = "";                             // a message that must survive the re-analysis it triggered
 
-function selectionParams() {                      // the file -> database -> time interval selection, as the server takes it
+// the file -> database -> time interval selection, as the server takes it; iv: another interval than A (comparing: B)
+function selectionParams(iv = state.interval) {
     const p = new URLSearchParams();
     state.excluded.forEach(d => p.append("exclude_db", d));
     state.excludedFiles.forEach(i => p.append("exclude_file", i));
-    if (state.interval) { p.set("from", state.interval.from); p.set("to", state.interval.to); }
+    if (iv) { p.set("from", iv.from); p.set("to", iv.to); }
     if (state.factFilters.length) p.set("ff", JSON.stringify(state.factFilters));
     if (state.extraDomain) p.set("xd", JSON.stringify(state.extraDomain));
     state.ips.forEach(ip => p.append("ip", ip));
@@ -87,7 +93,8 @@ async function exportAs(src, fallback) {
 
 // Export HTML: the selection plus what the page shows on top of it (the server adds the focused timeline)
 function exportHtml() {
-    const p = selectionParams();
+    const p = selectionParams(state.interval);
+    if (comparing()) { p.set("from2", state.cmp.from); p.set("to2", state.cmp.to); }   // the page compares: so does its copy
     if (pinsParam()) p.set("pins", pinsParam());
     p.set("view", JSON.stringify(viewState()));
     return exportAs("/api/export_html?" + p, "logtool-export.html");
@@ -100,26 +107,50 @@ function pinsParam() {
 }
 
 // true when this request's answer is what the page now shows (a newer one did not overtake it)
-async function analyzeNow() {
+async function analyzeNow(quiet = false) {     // quiet: no busy indicator (live mode's refreshes)
     const seq = ++analyzeSeq;                     // only the newest request may update the page
-    busy("analyze", "Analyzing…");
+    if (quiet !== true) busy("analyze", "Analyzing…");
     const sent = new Set(state.excluded);
     try {
-        const p = selectionParams();
+        const p = selectionParams(state.interval);
         if (pinsParam()) p.set("pins", pinsParam());
         if (!state.dbInit) p.set("init", "1");
         if (state.rowsAll) p.set("rows", state.rowsKey);                              // operation rows are only re-sent when the selection changes
         if (state.data && state.data.hist_key) p.set("hist", state.data.hist_key);  // interval changes do not resend the histogram
-        const j = await api("/api/analyze?" + p);
+        const pending = api("/api/analyze?" + p);
+        // comparing: B is asked for at the same time, like A (its histogram is A's: never re-sent)
+        let jb = null, bErr = null;
+        if (state.cmp && state.interval && state.dbInit) {
+            const pb = selectionParams(state.cmp);
+            if (pinsParam()) pb.set("pins", pinsParam());
+            if (state.cmpRows) pb.set("rows", state.cmpRowsKey);
+            if (state.data && state.data.hist_key) pb.set("hist", state.data.hist_key);
+            jb = api("/api/analyze?" + pb).catch(e => { bErr = e; return null; });
+        }
+        const j = await pending;
+        jb = jb && await jb;
         if (seq !== analyzeSeq) return false;
         if (j.hist.ops === null && state.data && state.data.hist) j.hist.ops = state.data.hist.ops;      // the per-operation timelines only travel when the file/db selection changes
         if (j.view.rows !== null) { state.rowsAll = j.view.rows; state.rowsKey = j.view.rows_key; }
         delete j.view.rows;
         if (!j.window) state.interval = state.anchor = state.focus = state.focusHist = null;   // an imported summary has no timeline left to select from
-        else if (state.interval)                  // the server clamps the interval to the logs (null: it covers them all)
-            state.interval = j.interval ? {from: j.interval[0], to: j.interval[1]} : null;
+        else if (state.interval)                  // the server clamps the interval to the logs (null: it covers them all,
+            state.interval = j.interval ? {from: j.interval[0], to: j.interval[1]}            // which, comparing, is still A)
+                : jb ? {from: j.window[0], to: j.window[1]} : null;
         state.data = j;
         state.files = j.files;
+        if (jb && j.window && state.interval) {
+            if (jb.view.rows !== null) { state.cmpRows = jb.view.rows; state.cmpRowsKey = jb.view.rows_key; }
+            delete jb.view.rows;
+            state.cmpData = jb;
+            state.cmp = jb.interval ? {from: jb.interval[0], to: jb.interval[1]} : {from: j.window[0], to: j.window[1]};   // clamped like A
+            orderAB();
+            if (state.focus && state.focus.two) Object.assign(state.focus, focusTarget());
+        } else {
+            if (bErr) carryNotice = "Comparison dropped: " + bErr.message;
+            state.cmp = state.cmpData = null;
+            if (state.focus && state.focus.two) state.focus = state.focusHist = null;   // it showed A and B
+        }
         for (const t of state.sqTags) if (sqData().labels[t.shape]) t.label = sqLabel(sqData().labels[t.shape]);   // a domain names shapes by id only
         // the server picks the databases on the first load and when every selected one has gone away
         if (!state.dbInit || j.excluded_db.join("\n") !== [...sent].sort().join("\n")) state.excluded = new Set(j.excluded_db);
@@ -147,7 +178,7 @@ async function analyzeNow() {
     }
     busy("analyze");
     renderAll();
-    if (state.focus && state.data) loadFocus();       // the focused timeline follows the selection and filters
+    if (state.focus && state.data) loadFocus(quiet === true);   // the focused timeline follows the selection and filters
     if (state.data && !$("#modal").hidden && form) {  // an open form follows too (or goes back, if it is gone)
         const top = $("#mScroll").scrollTop;
         if (reopen(form)) $("#mScroll").scrollTop = top;
@@ -205,20 +236,27 @@ async function resetAll() {
         try { Object.keys(localStorage).filter(k => k.startsWith("logtool.")).forEach(k => localStorage.removeItem(k)); } catch (e) { /* private mode */ }
         Object.assign(state, {
             anchor: null, interval: null, filter: "", histTags: [], issueTags: [], sqTags: [], histSize: "auto", histFit: true,
+            cmp: null, cmpData: null, cmpRows: null, cmpRowsKey: null, cmpArm: false, cmpView: "delta",
+            dsort: {key: "total_s", dir: -1}, dsortSq: {key: "total_s", dir: -1}, dsortIssues: -1,
             totalSeries: {bars: new Set(["req"]), lines: new Set(["avg_all"])}, focus: null, focusHist: null, factFilters: [], extraDomain: null, ips: [],
-            tableGroup: "operation", issueLevel: "all", issueFilter: "", sort: {key: "total_s", dir: -1},
-            hidden: {hist: false, table: false, issues: false, sel: false}, tz: "UTC",
+            tableGroup: "operation", issueLevel: "all", issueFilter: "", sort: {key: "total_s", dir: -1}, sqFilter: "", sqSort: {key: "total_s", dir: -1},
+            hidden: {hist: false, table: false, issues: false, sel: false, workers: true, events: true, sq: false}, tz: "UTC",
+            formSort: {key: "total_s", dir: -1},
+            markers: new Set(), selEvents: [], killLast: [], sqTables: [],
         });
         focusSeq++;
         state.rowsAll = state.rowsKey = null;
         state.hiddenCols = new Set(DEFAULT_HIDDEN);
+        state.formCols = new Set(DEFAULT_HIDDEN);
+        workersCache = {};
+        cronDaysCache = {};
+        ipKey = ipData = null;
+        ipQuery = "";          // the panel's cached answer belonged to the files just unloaded
         $("#colsMenu").hidden = true;
         $("#histSeriesMenu").hidden = true;
         renderFfButton();
         onlyDb = "";
-        dbScan.seq++;
-        dbScan.counts = null;
-        $("#dbScan").hidden = true;
+        $("#onlyDb").value = "";
         renderOnlyDb();
         for (const [id, v] of [["#filter", ""], ["#histFilter", ""], ["#tableGroup", "operation"], ["#issueLevel", "all"], ["#issueFilter", ""]]) $(id).value = v;
         setNotice("");

@@ -1,7 +1,7 @@
 "use strict";
 
 /* The details popups: one warning / error (openIssue), one operation / app / type (openDetail) with its
- * duration histogram and a cron job's requests, the Select button of a form.
+ * histograms (when its calls happened, how long they took) and a cron job's requests, the Select button of a form.
  * One of the page's scripts: templates/index.html lists them in load order (see ARCHITECTURE.md). */
 
 /* ---- popup with everything about one warning / error ------------------------------------------- */
@@ -15,7 +15,7 @@ function issueOpsTable(r) {
 }
 
 // "Select" in a form's sheet: the same as right-clicking its row (a histogram item, a row of the selected items table)
-const formSelected = () => !form ? false : form.kind === "slowq" ? isSqPicked(form.shape) : form.kind === "issue"
+const formSelected = () => !form ? false : form.kind === "slowq" ? isSqPicked(form.shape) : form.kind === "event" ? isSelEvent(...form.ev.slice(0, 3)) : form.kind === "sqtotal" ? isSqPicked(SQ_ALL) : form.kind === "evkind" || form.kind === "ips" || form.kind === "sqlist" || form.kind === "evlist" ? false : form.kind === "issue"
     ? state.issueTags.some(t => sameIssue(t, {level: form.key[0], logger: form.key[1], message: form.key[2]}))
     : isPicked(form.by, form.name);
 const selButton = () => `<button class="btn ghost selbtn${formSelected() ? " on" : ""}" id="formSel"` +
@@ -24,6 +24,8 @@ const selButton = () => `<button class="btn ghost selbtn${formSelected() ? " on"
 function toggleFormSelect() {
     if (!form) return;
     if (form.kind === "slowq") return form.shape && toggleSqTag(form.shape);
+    if (form.kind === "sqtotal") return toggleSqTag(SQ_ALL);
+    if (form.kind === "event") return toggleSelEvent(form.ev);
     if (form.kind === "issue") {
         const k = {level: form.key[0], logger: form.key[1], message: form.key[2]}, i = state.issueTags.findIndex(t => sameIssue(t, k));
         if (i >= 0) removeIssueTag(i); else addIssueTag(k);
@@ -42,6 +44,7 @@ function renderFormSelect() {
 
 function openIssue(key) {
     if (!state.data) return;
+    if (deltaOn()) return openIssueDelta(key);
     const v = view(), r = v.issues.find(x => sameIssue(x, key)), k = issueKeyOf(key);
     if (!r && !ffFind("issue", k)) return false;
     pushForm();
@@ -61,6 +64,8 @@ function openIssue(key) {
     const tabs = [
         {id: "details", label: "Details behind the grouping", html: `<div id="factsSection">${factsSection(r ? r.facts : [], "message template", owner, null, null, sig)}</div>`},
         {id: "ops", label: r ? `Parent operations (${nf0.format(r.ops_n)})` : "Parent operations", html: `<div class="pane-card">${r ? issueOpsTable(r) : `<div class="sub">No occurrence left with the current filters.</div>`}</div>`},
+        {id: "durations", label: "Histogram", html: `<div class="pane-card">${r && r.hist && state.data.hist ? freqHist(r.hist, state.data.hist.base, "occurrences")
+            : `<div class="sub">No occurrence left with the current filters.</div>`}</div>`},
     ];
     if (!state.data.imported && !SNAP) tabs.push({id: "raw", label: "Raw log lines", html: rawSection(r && r.sample)});
     showForm(key.level === "WARNING" ? "Warning details" : "Error details", sheet, tabs, key.level === "WARNING" ? "WARNING" : "ERROR");
@@ -101,6 +106,7 @@ function detailFacts(by, r) {
         f("Average · p95 · max", `<span style="color:${TONE.avg_ms}">${nf0.format(r.avg_ms)} ms</span> · ${fSec(r.p95_s)} s · ${fSec(r.max_s)} s`) +
         (job ? f("SQL / Python", "not split (background job)") : f("SQL / Python", `${fSec(r.sql_s)} s · ${fSec(r.python_s)} s`) +
             f("Queries", `${nf1.format(r.queries_per_call)} per call · ${nf1.format(r.ms_sql_per_query)} ms each`)) +
+        (r.fails ? f("Failed", `${nf0.format(r.fails)} · ${fPct(r.fail_pct)} of calls`) : "") +
         (r.http_5xx ? f("HTTP 5xx", nf0.format(r.http_5xx)) : "") +
         (by === "operation" ? f("Bottleneck", `<span class="badge b-${esc(r.bottleneck)}">${esc(r.bottleneck)}</span>`) : "") + `</div>`;
 }
@@ -115,14 +121,33 @@ function loadMoreBtn(key, total, shown) {
         ? `<button class="btn ghost loadmore" data-load-more="${esc(key)}">Load more <span class="sub">(${nf0.format(shown)} of ${nf0.format(total)} shown)</span></button>` : "";
 }
 
+// why its calls failed (see the parser's facts.failure): by cause, by HTTP status, the ERRORs logged while they ran
+const FAIL_WHAT = "A call fails on an HTTP 5xx, a 4xx other than 404, an ERROR logged while it ran (Odoo answers a failed " +
+    "RPC call, a UserError or an AccessError, with HTTP 200: its ERROR line is what tells), or a cron / automation run that ended failed or was killed.";
+function failuresSection(f, calls) {
+    if (!f || !f.fails) return `<div class="sub srcnote">No call failed. ${FAIL_WHAT}</div>`;
+    const tbl = (head, rows) => `<div class="table-wrap formtbl"><table class="static"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
+    const share = n => `<td>${fPct(calls ? 100 * n / calls : 0)}</td>`;
+    return `<div class="sub srcnote">${plural(f.fails, "call")} failed, ${fPct(calls ? 100 * f.fails / calls : 0)} of them. ${FAIL_WHAT}</div>` +
+        `<div class="pane-head"><b>Why</b><span class="sub">a call can have several causes</span></div>` +
+        tbl(`<th class="l">cause</th><th>calls</th><th>of calls</th>`,
+            f.causes.map(([c, n]) => `<tr><td class="l">${esc(c)}</td><td style="color:${TONE.calls}">${nf0.format(n)}</td>${share(n)}</tr>`).join("")) +
+        (f.statuses.length ? `<div class="pane-head"><b>HTTP statuses</b></div>` +
+            tbl(`<th class="l">status</th><th>calls</th><th>of calls</th>`,
+                f.statuses.map(([st, n]) => `<tr><td class="l">${esc(st)}</td><td style="color:${TONE.calls}">${nf0.format(n)}</td>${share(n)}</tr>`).join("")) : "") +
+        (f.errors.length ? `<div class="pane-head"><b>Errors logged while they ran</b><span class="sub">click one to open it</span></div>` +
+            tbl(`<th class="l">level</th><th class="l">message</th><th>times logged</th>`,
+                f.errors.map(e => `<tr class="link" data-open-issue="${esc(JSON.stringify([e.level, e.logger, e.message]))}"><td class="l">${esc(e.level)}</td>` +
+                    `<td class="l" title="${esc(e.logger)}">${esc(e.message)}</td><td style="color:${TONE.calls}">${nf0.format(e.n)}</td></tr>`).join("")) +
+            (f.errors_n > f.errors.length ? `<div class="sub">…and ${nf0.format(f.errors_n - f.errors.length)} more messages</div>` : "") : "");
+}
+
+// the operations of an app / type: the rows of the main table (the selection's 5,000 busiest operations) that belong to it
 function opsSection(d) {
-    const shown = Math.min(detailShown.ops, d.top_ops.length), tot = d.top_ops.reduce((s, o) => s + o.total_s, 0);
-    return `<div class="sub srcnote">Every operation of this ${GROUP_LABEL[d.by]}, heaviest first. Click one to open it.</div>` +
-        `<div class="table-wrap formtbl"><table class="static"><thead><tr><th class="l">operation</th><th>calls</th><th>total s</th><th>share</th><th>avg ms</th></tr></thead><tbody>` +
-        d.top_ops.slice(0, shown).map(o => `<tr class="link" data-open-op="${esc(o.operation)}"><td class="l">${esc(o.operation)}${ffBadge("operation", o.operation)}</td>` +
-            `<td style="color:${TONE.calls}">${nf0.format(o.calls)}</td><td>${fSec(o.total_s)}</td><td>${fPct(tot ? 100 * o.total_s / tot : 0)}</td>` +
-            `<td style="color:${TONE.avg_ms}">${nf0.format(o.calls ? 1000 * o.total_s / o.calls : 0)}</td></tr>`).join("") +
-        `</tbody></table></div>` + loadMoreBtn("ops", d.top_ops.length, shown);
+    const rows = opRows().filter(r => groupName(r, d.by) === d.name), shown = Math.min(detailShown.ops, rows.length);
+    return `<div class="sub srcnote">Every operation of this ${GROUP_LABEL[d.by]}, with the main table's columns` +
+        (rows.length < (d.ops_n || 0) ? ` (${nf0.format(rows.length)} of its ${nf0.format(d.ops_n)}: those among the 5,000 busiest of the selection)` : "") + `.</div>` +
+        formOpsTable(rows, shown) + loadMoreBtn("ops", rows.length, shown);
 }
 
 function sourcesSection(d, grouped) {
@@ -158,8 +183,80 @@ const durationsSection = (d, r) => {
         "calls", o ? (f && f.facts[DUR_FACT]) || [] : null);
 };
 
+// picked: what a bar says on hover, and the line under a histogram filtered on its spans (Clear drops the filter)
+const durPickTip = unit => `<span class="scale">Click a bar to start a range of spans, then another one (or the same one again) to keep only the ${unit} in it.</span>`;
+const durPicked = (picked, unit) => picked && picked.length ? `<div class="pane-tools"><span class="sub">Filtered to the ${unit} of ${plural(picked.length, "span")} of durations, highlighted.</span>` +
+    `<span class="grow"></span><button class="btn ghost" data-dur-clear="1">Clear</button></div>` : "";
+
+// a click on a duration bar: the first marks where a range starts, the second picks the spans from there to it, which
+// become the filter (the request time popup's custom condition, else the form's item filter); Esc drops the start
+let durAnchor = null;                                     // {svg, i}: the bar clicked first
+function pickDur(g) {
+    const svg = g.closest("svg"), i = +g.dataset.di;
+    if (!durAnchor || durAnchor.svg !== svg) {
+        svg.querySelectorAll(".anchor").forEach(x => x.classList.remove("anchor"));
+        durAnchor = {svg, i};
+        g.classList.add("anchor");
+        g.querySelector(".dcol").classList.add("anchor");
+        return;
+    }
+    const a = Math.min(durAnchor.i, i), b = Math.max(durAnchor.i, i);
+    durAnchor = null;
+    const vals = [...svg.querySelectorAll("g[data-dur]")].filter(x => +x.dataset.di >= a && +x.dataset.di <= b).map(x => x.dataset.dur);
+    return setDur(svg, vals);
+}
+function setDur(el, vals) {
+    durAnchor = null;
+    if (el.closest("#reqHistBody")) return setReqDur(vals);
+    const o = formOwner();
+    if (o) setFact(o.by, o.name, DUR_FACT, vals);
+}
+
+// when the calls (occurrences, runs) happened over the time interval shown (the whole log without one), like the
+// main histogram's bars: rows [[bucket start minute, how many, sql s, python s, unsplit s, failed]] of `base` minutes
+const FREQ_BARS = 120;                                    // at most this many bars
+function freqHist(rows, base, unit) {
+    const w = state.data.window, iv = state.interval;
+    let from = iv ? iv.from : w && w[0], to = iv ? iv.to : w && w[1];
+    if (from == null) {
+        if (!rows.length) return `<div class="sub">No ${unit}.</div>`;
+        from = rows[0][0] * 60;
+        to = (rows[rows.length - 1][0] + base) * 60;
+    }
+    const span = Math.max(1, (to - from) / 60), ok = SIZES.filter(s => s >= base && s % base === 0);
+    const size = ok.find(s => span / s <= FREQ_BARS) || ok[ok.length - 1] || base;
+    const k0 = Math.floor(from / 60 / size) * size, k1 = Math.floor((Math.ceil(to / 60) - 1) / size) * size, n = Math.max(1, (k1 - k0) / size + 1);
+    const cnt = new Array(n).fill(0), fl = new Array(n).fill(0);
+    for (const r of rows) {
+        const i = Math.floor(r[0] / size) - k0 / size;
+        if (i >= 0 && i < n) { cnt[i] += r[1]; fl[i] += r[5] || 0; }
+    }
+    const total = cnt.reduce((a, b) => a + b, 0);
+    if (!total) return `<div class="sub">No ${unit} in this span.</div>`;
+    const W = 900, H = 220, L = 52, R = 12, T = 14, B = 44, gw = (W - L - R) / n, top = niceMax(Math.max(...cnt));
+    const y = v => T + (H - T - B) * (1 - v / top), bw = Math.max(1, gw * 0.82);
+    let svg = [0, .5, 1].map(f => `<line x1="${L}" x2="${W - R}" y1="${y(top * f)}" y2="${y(top * f)}" class="grid"/>` +
+        `<text x="${L - 6}" y="${y(top * f) + 4}" text-anchor="end" class="dim">${fTick(top * f)}</text>`).join("");
+    svg += cnt.map((c, i) => {
+        const x0 = L + i * gw, t = (k0 + i * size) * 60;
+        const tip = `<b>${fTsTz(t)}</b> · ${fSize(size)}<br>${nf0.format(c)} ${unit}` + (fl[i] ? ` · <span style="color:#ef5350">${nf0.format(fl[i])} failed</span>` : "");
+        return `<g data-tip="${esc(tip)}"><rect class="dcol" x="${x0}" y="${T}" width="${gw}" height="${H - T - B}"/>` +
+            (c ? `<rect x="${x0 + (gw - bw) / 2}" y="${y(c)}" width="${bw}" height="${H - B - y(c)}" fill="${TONE.calls}" rx="1"/>` : "") +
+            (fl[i] ? `<rect x="${x0 + (gw - bw) / 2}" y="${y(fl[i])}" width="${bw}" height="${H - B - y(fl[i])}" fill="#ef5350" rx="1"/>` : "") + `</g>`;
+    }).join("");
+    const step = Math.max(1, Math.ceil(n / 6));
+    for (let i = 0; i < n; i += step) {
+        const [d, tm] = fTsTz((k0 + i * size) * 60).split(" ");
+        svg += `<text x="${L + i * gw}" y="${H - B + 15}" text-anchor="middle" class="dim">${d}</text>` +
+               `<text x="${L + i * gw}" y="${H - B + 28}" text-anchor="middle" class="dim">${tm.slice(0, 5)}</text>`;
+    }
+    return `<div class="sub srcnote">When the ${unit} happened: ${nf0.format(total)} over ${iv ? "the time interval" : "the whole log"}, ` +
+        `one bar per ${fSize(size)}${fl.some(Boolean) ? ", the failed ones in red" : ""}${state.tz !== "UTC" ? ` (times in ${esc(state.tz)})` : ""}.</div>` +
+        `<svg class="durhist" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(unit)} over time">${svg}</svg>`;
+}
+
 // dur: {bins, estimated} (see _durations in web/durations.py); marks: [[label, ms, color]], dashed lines; unit: what is counted;
-// picked: the DUR_FACT values filtered to, the bars then click to toggle them (null: not clickable)
+// picked: the DUR_FACT values filtered to, the bars then pick a range of them (null: not clickable)
 function durHist(dur, marks, unit, picked = null) {
     const bins = (dur && dur.bins) || [];
     if (!bins.length) return `<div class="sub">No timed ${unit}.</div>`;
@@ -177,8 +274,8 @@ function durHist(dur, marks, unit, picked = null) {
     svg += bins.map(([lo, hi, n], i) => {
         const v = `${lo}-${hi === null ? "" : hi}`, on = picked && picked.includes(v);
         const tip = `<b>${hi === null ? `≥ ${fMs(lo)}` : `${fMs(lo)} – ${fMs(hi)}`}</b><br>${nf0.format(n)} ${unit} · ${fPct(total ? 100 * n / total : 0)}` +
-            (picked ? `<span class="scale">Click to ${on ? "stop filtering" : "filter"} to these ${unit}.</span>` : "");
-        return `<g data-tip="${esc(tip)}"${picked ? ` data-dur="${v}"` : ""}><rect class="dcol${on ? " on" : ""}" x="${L + i * w}" y="${T}" width="${w}" height="${H - T - B}"/>` +
+            (picked ? durPickTip(unit) : "");
+        return `<g data-tip="${esc(tip)}"${picked ? ` data-dur="${v}" data-di="${i}"` : ""}><rect class="dcol${on ? " on" : ""}" x="${L + i * w}" y="${T}" width="${w}" height="${H - T - B}"/>` +
             (n ? `<rect x="${L + i * w + 1}" y="${y(n)}" width="${Math.max(1, w - 2)}" height="${H - B - y(n)}" fill="${TONE.calls}" rx="1.5"` +
                 (picked && picked.length && !on ? ` opacity=".35"` : "") + `/>` : "") + `</g>` +
             (i % every ? "" : `<text x="${L + i * w}" y="${H - B + 16}" text-anchor="middle" class="dim">${fMs(lo)}</text>`);
@@ -194,7 +291,7 @@ function durHist(dur, marks, unit, picked = null) {
         (dur.estimated ? ` Counts are estimated from a sample of the ${unit}.` : "") +
         (dur.unfiltered ? ` Filtered on its durations: the bars count every ${unit.replace(/s$/, "")} of the selection, before the item filters, ` +
             `and the spans kept are highlighted.` : "") + `</div>` +
-        `<svg class="durhist" viewBox="0 0 ${W} ${H}" role="img" aria-label="Call durations">${svg}</svg>`;
+        `<svg class="durhist" viewBox="0 0 ${W} ${H}" role="img" aria-label="Call durations">${svg}</svg>` + durPicked(picked, unit);
 }
 
 // first / last seen, once the details have loaded: more widgets in the sheet
@@ -202,8 +299,14 @@ const spanFacts = d => !d.first ? "" : [["First seen", fStamp(d.first)], ["Last 
     ["Active in", `${nf0.format(d.active_minutes)} distinct minutes`]].map(([k, val]) =>
     `<div class="fact"><span class="k">${k}</span><span class="val">${esc(val)}</span></div>`).join("");
 
+// what the Logged during tab says of the users and records its lines name
+const loggedNote = grouped => `Users and records named in the lines logged while ${grouped ? "its operations" : "it"} ran (ORM calls, warnings and their tracebacks), ` +
+    `each counted once per request: they tell which records a request worked on, and filtering by one keeps only those requests.`;
+const loggedEmpty = grouped => `None of the lines logged while ${grouped ? "its operations" : "it"} ran name a user or a record. The ORM's <code>call model(ids).method()</code> lines need <code>--log-level=debug</code>.`;
+
 function openDetail(by, name) {
     if (!state.data) return false;
+    if (deltaOn()) return openDetailDelta(by, name);
     const r = detailRow(by, name);
     if (!r && !ffFind(by, name)) return false;                               // a filtered row stays reachable to change its filter
     pushForm();
@@ -222,7 +325,8 @@ function openDetail(by, name) {
     const tabs = [
         {id: "details", label: "Details behind the grouping", html: `<div id="factsSection">${loading}</div>`},
     ];
-    tabs.push({id: "durations", label: "Histogram", html: `<div class="pane-card" id="durSection">${loading}</div>`});
+    tabs.push({id: "durations", label: "Histogram", html: `<div class="pane-card" id="freqSection">${loading}</div><div class="pane-card" id="durSection">${loading}</div>`});
+    tabs.push({id: "failures", label: r && r.fails ? `Failures (${nf0.format(r.fails)})` : "Failures", html: `<div class="pane-card" id="failSection">${loading}</div>`});
     const cron = by === "operation" && name.startsWith("cron: ") && !state.data.imported && !SNAP;
     if (cron) tabs.push({id: "meanwhile", label: "Requests during runs", html: `<div class="pane-card" id="cronReqSection">${loading}</div>`});
     if (grouped) tabs.push({id: "ops", label: "Operations", html: `<div class="pane-card" id="opsSection">${loading}</div>`});
@@ -232,14 +336,13 @@ function openDetail(by, name) {
     if (!state.data.imported && !SNAP) tabs.push({id: "raw", label: "Raw log lines", html: rawSection()});
     showForm(DETAIL_TITLE[by], sheet, tabs, by);
     const owner = {by, name}, what = grouped ? GROUP_LABEL[by] : "operation name";
-    const loggedNote = `Users and records named in the lines logged while ${grouped ? "its operations" : "it"} ran (ORM calls, warnings and their tracebacks), ` +
-        `each counted once per request: they tell which records a request worked on, and filtering by one keeps only those requests.`;
-    const loggedEmpty = `None of the lines logged while ${grouped ? "its operations" : "it"} ran name a user or a record. The ORM's <code>call model(ids).method()</code> lines need <code>--log-level=debug</code>.`;
     if (state.data.imported) {                                               // no log behind it: only what the export kept
         $("#factsSection").innerHTML = factsSection(r && r.facts, what, null, null, null, r && {base: r.calls, unit: "calls", span: null});
         $("#loggedFacts").innerHTML = "";
         for (const id of ["#opsSection", "#srcSection"]) if ($(id)) $(id).innerHTML = `<div class="sub">An imported summary keeps no log lines.</div>`;
         $("#durSection").innerHTML = `<div class="sub">An imported summary keeps no call durations.</div>`;
+        $("#freqSection").innerHTML = `<div class="sub">An imported summary keeps the timeline of the busiest operations only: see the main histogram.</div>`;
+        $("#failSection").innerHTML = `<div class="sub">An imported summary keeps how many calls failed (${nf0.format((r && r.fails) || 0)}), not why.</div>`;
         return true;
     }
     const p = selectionParams();
@@ -253,16 +356,18 @@ function openDetail(by, name) {
         const sig = detailSig(d);
         $("#factsSection").innerHTML = factsSection(d.facts, what, owner, null, null, sig);
         $("#loggedFacts").innerHTML = `<div class="pane-card logged-card"><div class="pane-head"><b>Details in these lines</b></div>` +
-            factsSection(d.logged_facts, what, owner, loggedNote, loggedEmpty, sig) + `</div>`;
+            factsSection(d.logged_facts, what, owner, loggedNote(grouped), loggedEmpty(grouped), sig) + `</div>`;
         if (!d.found) {
             const msg = `<div class="sub">${ffFind(by, name) ? gone : `This ${GROUP_LABEL[by]} is not in the current selection any more.`}</div>`;
-            for (const id of ["#opsSection", "#srcSection", "#durSection", "#rawOcc"]) if ($(id)) $(id).innerHTML = msg;
+            for (const id of ["#opsSection", "#srcSection", "#freqSection", "#durSection", "#failSection", "#rawOcc"]) if ($(id)) $(id).innerHTML = msg;
             return;
         }
         lastDetail = {by, name, r, d};
         const facts = $("#mSheet .facts");
         if (facts) facts.insertAdjacentHTML("beforeend", spanFacts(d));
+        $("#freqSection").innerHTML = d.timeline ? freqHist(d.timeline.rows, d.timeline.base, "calls") : `<div class="sub">No timeline in this export.</div>`;
         $("#durSection").innerHTML = durationsSection(d, r);
+        $("#failSection").innerHTML = failuresSection(d.failures, d.calls);
         if (grouped) { $("#opsSection").innerHTML = opsSection(d); setTabLabel("ops", `Operations (${nf0.format(d.top_ops.length)})`); }
         $("#srcSection").innerHTML = sourcesSection(d, grouped);
         if (d.sources.total) setTabLabel("sources", `Logged during (${nf0.format(d.sources.total)})`);
@@ -270,7 +375,7 @@ function openDetail(by, name) {
     }).catch(e => {                                                          // say so in every pane still waiting
         if (seq !== detailSeq) return;
         const msg = `<div class="sub err">Could not load the details: ${esc(e.message)}</div>`;
-        for (const id of ["#factsSection", "#loggedFacts", "#durSection", "#opsSection", "#srcSection", "#rawOcc"]) {
+        for (const id of ["#factsSection", "#loggedFacts", "#freqSection", "#durSection", "#failSection", "#opsSection", "#srcSection", "#rawOcc"]) {
             const el = $(id);
             if (el && el.querySelector(".loading")) el.innerHTML = msg;
         }

@@ -105,6 +105,23 @@ def test_focused_timeline_has_minute_buckets(c):
 
 
 @case
+def test_focus_on_two_compared_intervals_cuts_out_the_time_between(c):
+    upload(c, "f.log", FF_LOG)
+    w = analyze(c)[1]["window"]
+    a, b = (w[0], w[0] + 300), (w[0] + 1200, w[1])
+    t = c.get("/api/timeline?from=%d&to=%d&from2=%d&to2=%d" % (a + b)).get_json()
+    assert t["segs"] == [list(a), list(b)] and (t["from"], t["to"]) == (a[0], b[1]) and t["base"] == 1, t
+    assert sum(e[1] for e in t["all"]) == 3, t                                 # 2 requests in A, 1 in B
+    inside = lambda m: any(lo // 60 <= m < -(-hi // 60) for lo, hi in (a, b))  # noqa: E731
+    assert all(inside(e[0]) for e in t["all"]), t                              # nothing from the time between
+    assert c.get("/api/timeline?from=%d&to=%d&from2=%d&to2=%d" % (b + a)).get_json()["segs"] == [list(a), list(b)]
+    t = c.get("/api/timeline?from=%d&to=%d&from2=%d&to2=%d" % (a + (w[0] + 300, w[0] + 900))).get_json()
+    assert t["segs"] == [[w[0], w[0] + 900]], t                                # touching: one span
+    assert c.get("/api/timeline?from=%d&to=%d&from2=%d&to2=%d" % (a + (w[1] + 99, w[1] + 999))).status_code == 400
+    assert c.get("/api/timeline?from=%d&to=%d&from2=x&to2=5" % a).status_code == 400
+
+
+@case
 def test_a_pinned_error_outside_the_top_60_is_still_sent(c):
     from urllib.parse import quote
     lines = []
@@ -137,3 +154,27 @@ def test_ipv6_loopback_host_without_a_port_is_allowed(c):
         assert c.get("/api/files", headers={"Host": "[2001:db8::1]:5000"}).status_code == 403
     finally:
         web.app.config["LOOPBACK_ONLY"] = False
+
+
+@case
+def test_a_shutdown_is_an_operation(c):
+    down = b"2026-09-14 13:09:00,000 4242 INFO ? odoo.service.server: Initiating shutdown\n"
+    upload(c, "f.log", FF_LOG + down + down.replace(b"Initiating shutdown", b"Hit CTRL-C again or send a second signal to force the shutdown."))
+    rows = [r for r in analyze(c)[1]["view"]["rows"] if r["family"] == "shutdown"]
+    assert [(r["operation"], r["calls"]) for r in rows] == [("server shutdown", 1)], rows
+    lines = c.get("/api/op_lines?by=operation&name=server%20shutdown").get_json()
+    assert len(lines) == 1, lines                                                  # its raw line is found again
+
+
+@case
+def test_a_shutdown_has_a_timeline_even_past_the_busiest_operations(c):
+    from unittest import mock
+    from logtool.web import analysis, results
+    down = b"2026-09-14 13:09:00,000 4242 INFO ? odoo.service.server: Initiating shutdown\n"
+    upload(c, "f.log", FF_LOG + down)
+    with mock.patch.object(results, "MAX_HIST_OPS", 1), mock.patch.object(analysis, "MAX_HIST_OPS", 1):
+        j = analyze(c)[1]
+        assert "server shutdown" in [o["operation"] for o in j["hist"]["ops"]], j["hist"]["ops"]   # it takes no time
+        w = j["window"]
+        t = c.get("/api/timeline?from=%d&to=%d" % (w[0], w[1] + 60)).get_json()
+        assert "server shutdown" in [o["operation"] for o in t["ops"]], t

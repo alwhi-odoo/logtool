@@ -69,6 +69,88 @@ def sq_shape(sql):
     return hashlib.sha1(text.lower().encode("utf-8", "replace")).hexdigest()[:12], text
 
 
+# what a query reads and writes: the names after FROM / JOIN (read), UPDATE / INSERT INTO / DELETE FROM (written)
+_SQ_WORD = re.compile(r'"(?:[^"]|"")*"|[A-Za-z_][\w$]*|\S')
+_SQ_NOT_TABLE = frozenset(("select", "lateral", "where", "set", "values", "on", "using", "group", "order", "limit", "offset",
+                           "union", "except", "intersect", "returning", "default", "with", "as"))
+_SQ_CLAUSE = frozenset(("select", "where", "group", "having", "order", "limit", "offset", "union", "except", "intersect",
+                        "returning", "set", "window", "values"))             # what ends a FROM list
+_SQ_FROM_ARGS = frozenset(("extract", "substring", "trim", "position", "overlay"))   # f(x FROM y): no table
+
+
+def sq_tables(sql):
+    """((table, "read" | "write"), ...) of a query, sorted, each once (a table both read and written: twice): the
+    names after FROM, JOIN, UPDATE, INSERT INTO and DELETE FROM, its subqueries' too, but not its WITH queries'
+    own names, functions (FROM unnest(...)) or EXTRACT(x FROM y). Lower case; "public." dropped."""
+    toks = _SQ_WORD.findall(sq_censor(sql))
+    low = [t.lower() for t in toks]
+    ident = [t[0] == '"' or t[0] == "_" or t[0].isalpha() for t in toks]
+    out, opened, n = set(), [], len(toks)
+    ctes = set()                                 # WITH x [(columns)] AS [NOT] [MATERIALIZED] (...): no table
+    for i in range(n - 2):
+        if not ident[i]:
+            continue
+        j = i + 1
+        if toks[j] == "(":                       # its column names
+            depth = 0
+            while j < n:
+                depth += (toks[j] == "(") - (toks[j] == ")")
+                j += 1
+                if not depth:
+                    break
+        if j < n and low[j] == "as":
+            j += 1
+            while j < n and low[j] in ("not", "materialized"):
+                j += 1
+            if j < n and toks[j] == "(":
+                ctes.add(low[i].strip('"'))
+
+    def name_at(i):                              # (name, index after it) of a possibly qualified name at i, else None
+        if i >= n or not ident[i] or low[i] in _SQ_NOT_TABLE:
+            return None
+        parts, j = [toks[i].strip('"').lower()], i + 1
+        if j + 1 < n and toks[j] == "." and ident[j + 1]:
+            parts.append(toks[j + 1].strip('"').lower())
+            j += 2
+        if len(parts) == 2 and parts[0] == "public":
+            parts = parts[1:]
+        return ".".join(parts), j
+
+    in_from = {}                                 # bracket depth -> in a FROM clause there (its commas list tables)
+    for i, w in enumerate(low):
+        d = len(opened)
+        if w == "(":
+            opened.append(low[i - 1] if i else "")
+            continue
+        if w == ")":
+            in_from.pop(d, None)
+            if opened:
+                opened.pop()
+            continue
+        if w in _SQ_CLAUSE:
+            in_from[d] = False
+            continue
+        if w == "from":
+            if (opened and opened[-1] in _SQ_FROM_ARGS) or (i and low[i - 1] == "distinct"):
+                continue
+            in_from[d] = True
+        elif not (w in ("join", "update", "into") or (w == "," and in_from.get(d))):
+            continue
+        mode = "write" if w in ("update", "into") or (w == "from" and i and low[i - 1] == "delete") else "read"
+        j = i + 1
+        if j < n and low[j] == "only":
+            j += 1
+        got = name_at(j)
+        if got is None:
+            continue
+        name, j = got
+        if j < n and toks[j] == "(" and w != "into":         # a function, not a table
+            continue
+        if name not in ctes:
+            out.add((name, mode))
+    return tuple(sorted(out))
+
+
 def sq_sniff(path, name=None):
     """Is this a slow-query log? Its name says so, or one of its first lines is an entry header."""
     if SQ_NAME.search(name or os.path.basename(path)):

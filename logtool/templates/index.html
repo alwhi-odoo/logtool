@@ -11,13 +11,27 @@
 <header class="topbar">
     <h1>Odoo Log Summary</h1>
     <div class="topbar-interval" id="topInterval" hidden>
-        <span class="k">Time interval</span>
+        <span class="k" id="ivLabel">Time interval</span>
         <input type="text" id="tFrom" placeholder="YYYY-MM-DD HH:MM:SS" spellcheck="false" autocomplete="off">
         <span class="k">→</span>
         <input type="text" id="tTo" placeholder="YYYY-MM-DD HH:MM:SS" spellcheck="false" autocomplete="off">
         <span class="tag" id="ivTag"></span>
-        <button class="btn ghost live-only" id="clearTop" hidden data-tip="Remove the time interval and show the whole selection again.">Clear</button>
+        <button class="btn ghost live-only" id="clearTop" hidden data-tip="Remove the time interval (and B, when comparing) and show the whole selection again.">Clear</button>
+        <span class="cmpgrp" id="cmpGrp" hidden>
+            <span class="k cmpb" data-tip="A second time interval to compare with the first (A): type it, or shift + click two histogram bars.">B</span>
+            <input type="text" id="tFrom2" placeholder="compare with…" spellcheck="false" autocomplete="off">
+            <span class="k">→</span>
+            <input type="text" id="tTo2" placeholder="YYYY-MM-DD HH:MM:SS" spellcheck="false" autocomplete="off">
+            <span class="tag cmpb" id="ivTag2" hidden></span>
+            <button class="btn ghost live-only" id="clearCmp" hidden data-tip="Stop comparing: show the time interval (A) alone again. Clear (next to A) clears both.">Clear B</button>
+        </span>
+        <span class="seg cmpview" id="cmpMeasure" hidden role="group" aria-label="How the changes are measured"
+              data-tip="Comparing, every number is the change from A to B: <b>Δ value</b> B − A, or <b>Δ %</b> how much that is of A. The tables sort by it. Hover a number for A's and B's.">
+            <button class="btn ghost" data-cmp-measure="abs">Δ value</button><button class="btn ghost" data-cmp-measure="pct">Δ %</button>
+        </span>
     </div>
+    <span class="livetag" id="liveTag" hidden data-tip="Live mode: this file is read again as Odoo writes it, and everything below follows. The histogram picks a window (the last minute, 10 minutes, hour) instead of a time interval. Stop keeps it loaded as it is.">
+        <i></i>Live · <span id="liveName"></span><span id="livePaused" hidden> · paused while the raw log lines are open</span><button class="btn ghost" id="liveStop">Stop</button></span>
     <span class="tag" id="tzTag" hidden data-tip="Bucket times in the histogram below are shown in this timezone. Everything else (time interval inputs, stats, log lines) stays UTC, matching the log."></span>
     <div class="topbar-actions live-only">
         <button class="btn accent" id="clearIp" hidden></button>
@@ -27,6 +41,8 @@
         <button class="btn ghost" id="exportHtmlBtn" hidden
                 data-tip="Downloads this page as one standalone .html file to open in any browser, with only the selected databases in it (the others are not even named). It opens read-only, as it is now: no other time interval, filter or raw log lines, and the details of the top rows only. What lines without a database (None) logged is censored: IPs, sessions, logins, emails, user and record ids become pseudonyms.">Export HTML</button>
         <button class="btn ghost" id="exportTxtBtn" hidden>Export text</button>
+        <button class="btn ghost" id="liveBtn" hidden
+                data-tip="<b>Live log</b><br>Watch one log file of this machine as Odoo writes it (the file its <code>--logfile</code> names): the histogram and the tables follow it every 2 seconds. While live, the histogram picks a window (the last minute, 10 minutes or hour) instead of a time interval.">Live log</button>
         <button class="btn ghost" id="importBtn"
                 data-tip="Load a summary saved earlier with Export summary (a small .json file) instead of re-uploading and re-parsing the original logs. It opens read-only: no database, time-interval or histogram filtering.">Import summary</button>
         <button class="btn primary" id="addBtn">+ Add logs</button>
@@ -54,21 +70,9 @@
             <div class="card box" id="dbBox">
                 <div class="box-head"><h2>Databases</h2><span class="sub" id="dbSub"></span></div>
                 <div class="onlydb live-only">
-                    <label for="onlyDb" class="sub"
-                           data-tip="<b>Only read one database</b><br>Set it before adding big logs that hold many databases: the lines of every other database (and their tracebacks) are skipped as soon as their header is read, so loading is faster and uses less memory. Lines without a database are always read. Changing it reads the loaded logs again.">Only read database</label>
-                    <input type="text" id="onlyDb" placeholder="every database" spellcheck="false" autocomplete="off">
+                    <label for="onlyDb" class="sub" id="onlyDbLabel">Filter on db:</label>
+                    <input type="search" id="onlyDb" spellcheck="false" autocomplete="off">
                     <button class="btn ghost" id="onlyDbClear" hidden>Read every database</button>
-                    <button class="btn ghost" id="dbScanBtn"
-                            data-tip="Pick a log file (plain or .gz) to list the databases it holds and how many lines each has. The file is read here in the browser, not loaded.">Find databases in a log file…</button>
-                    <input type="file" id="dbScanPicker" multiple hidden>
-                </div>
-                <div class="dbscan live-only" id="dbScan" hidden>
-                    <div class="dbscan-head">
-                        <input type="search" id="dbScanFilter" placeholder="Search databases…" spellcheck="false" autocomplete="off">
-                        <span class="sub" id="dbScanSub"></span>
-                        <button class="btn ghost" id="dbScanClose">Close</button>
-                    </div>
-                    <div class="pills" id="dbScanList"></div>
                 </div>
                 <div class="pills" id="dbs"><span class="sub">Load a log file to see its databases.</span></div>
             </div>
@@ -86,9 +90,12 @@
         <div class="panel-head">
             <h2>Requests over time <span class="count" id="histCount"></span></h2>
             <div class="panel-tools">
+                <span class="seg" id="liveSpan" hidden role="group" aria-label="Live window"
+                      data-tip="Live mode: show only the last minute, 10 minutes or hour by the clock, moved on every 2 seconds. Every panel follows."></span>
                 <button class="btn ghost" id="histFit">Fit all buckets</button>
-                <button class="btn ghost live-only" id="clearHist" hidden data-tip="Remove the time interval and show the whole selection again.">Clear interval</button>
+                <button class="btn ghost live-only" id="clearHist" hidden data-tip="Remove the time interval (and B, when comparing) and show the whole selection again.">Clear interval</button>
                 <button class="btn ghost live-only" id="histFocusSel" hidden data-tip="Focus on the interval selected inside the focused chart: a narrower span, with finer buckets.">Focus interval</button>
+                <button class="btn ghost live-only" id="histCmp" hidden>Compare…</button>
                 <button class="btn ghost live-only" id="histFocus" disabled>Focus interval</button>
                 <div class="menu-wrap">
                     <button class="select-like" id="histSeriesBtn" data-tip="What the chart plots: <b>total</b> plus one item per search, right-clicked table row or error, each with its own bars and lines (average / total ms, split into Python and SQL, and requests).">Chart items &amp; series ▾</button>
@@ -115,7 +122,8 @@
         <div class="panel-body" id="histBody">
             <div class="hist-key" id="histKey" aria-label="Chart key"></div>
             <div class="hist-scroll"><svg id="hist" role="img" aria-label="Requests over time"></svg></div>
-            <div class="sub hist-note live-only">Click a bar to start a time range, then a second bar (or the same one again) to select it; Esc cancels. <b>Focus interval</b> then shows just that range, with finer buckets.</div>
+            <div class="sub hist-note live-only">Click a bar to start a time range, then a second bar (or the same one again) to select it; Esc cancels. <b>Focus interval</b> then shows just that range, with finer buckets.
+                Shift + click two bars (or <b>Compare…</b>) for a second range, B, to compare with it.</div>
         </div>
     </section>
 
@@ -124,11 +132,10 @@
             <h2><span id="tableTitle">Top operations</span> <span class="count" id="rowCount"></span></h2>
             <div class="panel-tools">
                 <select id="tableGroup" aria-label="Group rows by"
-                        data-tip="<b>Operation</b>: every endpoint / model.method / job.<br><b>App</b>: which Odoo app owns the work (sale, stock, account, mail…).<br><b>Type</b>: what kind of work it is (ui.read, ui.action, api.write, report, assets, cron…).<br><b>Slow query</b>: every query of the PostgreSQL slow-query logs, one row each.">
+                        data-tip="<b>Operation</b>: every endpoint / model.method / job.<br><b>App</b>: which Odoo app owns the work (sale, stock, account, mail…).<br><b>Type</b>: what kind of work it is (ui.read, ui.action, api.write, report, assets, cron…).">
                     <option value="operation">By operation</option>
                     <option value="app">By app</option>
                     <option value="family">By type</option>
-                    <option value="slowq" hidden>By slow query</option>
                 </select>
                 <input type="search" id="filter" placeholder="Filter (type, app or operation)…" spellcheck="false">
                 <div class="menu-wrap">
@@ -142,7 +149,6 @@
             <div class="table-wrap"><table id="tbl"></table></div>
         </div>
     </section>
-
 
     <section class="card panel" id="issuesPanel" hidden>
         <div class="panel-head">
@@ -238,7 +244,7 @@
    loads, a script can only use what an earlier one defines. ARCHITECTURE.md says what each one holds. An Export HTML
    page (snapshot) carries the same scripts in the same order, inline: js maps each file name to its text. #}
 {% set scripts = ["core", "api", "selection", "stats", "filter_editor", "histogram", "tables", "chart_items", "slowq",
-                  "rawlines", "form", "facts", "details", "events"] %}
+                  "rawlines", "form", "facts", "details", "compare", "compare_form", "workers", "live", "events"] %}
 {% if snapshot %}<script type="application/json" id="snapshot">{{ snapshot|tojson }}</script>
 {% for name in scripts %}<script>{{ js[name + ".js"]|safe }}</script>
 {% endfor %}{% else %}{% for name in scripts %}<script src="{{ url_for('static', filename=name + '.js') }}"></script>

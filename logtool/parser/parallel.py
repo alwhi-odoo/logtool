@@ -251,7 +251,7 @@ def profile_files(a, paths, jobs=None, spans=None, chunks=None, min_chunk=PAR_MI
         marks.append((None, cron_marks(result[0])))
     if chunks is None:                                   # runs killed in another piece than they started in
         book_cron_kills([r for _, r in pair_cron_kills(marks)],
-                        prof._part if getattr(a, "split_db", False) else (lambda db: prof))
+                        prof._part if getattr(a, "split_db", False) else (lambda db: prof), prof.load)
     for lst in prof.index.values():
         lst.sort()
     return prof.finalize()

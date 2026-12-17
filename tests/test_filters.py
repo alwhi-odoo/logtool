@@ -5,7 +5,7 @@ from __future__ import annotations
 
 
 from support import (
-    AUTH, CONFIRM, CRON, FF_LOG, LOGGED_LOG, LOGIN, OP, _ff, _post_domain, _profile, analyze, case, detail, upload,
+    AUTH, CONFIRM, CRON, FF_LOG, LOGGED_LOG, LOGIN, OP, RPC, _ff, _post_domain, _profile, analyze, case, detail, upload,
 )
 
 from logtool import web
@@ -112,3 +112,28 @@ def test_a_long_traceback_still_names_its_exception_under_a_filter(c):
     for f in (None, ff):
         p = web.selection._merge([_profile(text, f)[1].parts], frozenset())
         assert [e[4] for e in p.issues.values()] == ["ValueError"], f
+
+
+@case
+def test_filter_by_ip_lists_what_each_client_did(c):
+    late = RPC.replace(b"13:05:09", b"13:15:09")
+    upload(c, "f.log", RPC % b"0.2" + RPC % b"0.3" + late % b"0.5" + RPC.replace(b"10.0.0.1", b"10.0.0.9") % b"0.1")
+    analyze(c)
+    d = c.get("/api/clients").get_json()
+    assert d["ips"] == 2 and d["requests"] == 4 and d["avg_requests"] == 2, d
+    one, nine = d["rows"]
+    assert (one["ip"], one["requests"], one["span_s"]) == ("10.0.0.1", 3, 11 * 60) and "active_min" not in one, one
+    assert nine["ip"] == "10.0.0.9" and nine["requests"] == 1 and nine["avg_ms"] == 200, nine
+    assert c.get("/api/clients?ip=10.0.0.9").get_json()["ips"] == 1       # it follows the IP filter sent (the page sends none)
+
+
+@case
+def test_every_client_ip_is_listed_with_all_its_requests(c):
+    # past 500 clients (ip, or ip + session) a parsed piece only counted the rest as "other clients": the list lost
+    # those IPs, and an IP kept in one chunk but not in a later one showed part of its requests
+    lines = [RPC.replace(b"10.0.0.1", b"10.1.%d.%d" % (i // 250, i % 250)) % b"0.1" for i in range(700)]
+    upload(c, "f.log", b"".join(lines) + RPC.replace(b"10.0.0.1", b"10.1.2.199") % b"0.1")
+    analyze(c)
+    d = c.get("/api/clients").get_json()
+    assert d["ips"] == 700 and d["requests"] == 701 and d["other"] == 0, {k: d[k] for k in ("ips", "requests", "other")}
+    assert d["rows"][0]["ip"] == "10.1.2.199" and d["rows"][0]["requests"] == 2, d["rows"][0]

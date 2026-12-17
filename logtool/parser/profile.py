@@ -16,19 +16,57 @@ from .domain_eval import extra_pred
 from .facts import (
     CLIENT_FACTS, CLIENT_KEEP, CLIENT_OTHER, FACT_LEN, FACT_OTHER, F_DUR, F_IP, F_SESSION, F_URL, ISSUE_MORE_LINES,
     LOGGED_OF, _client_want, _detail_facts, _fact, _fact_time, _facts_ok, _num_facts, _op_filter_ok, issue_fields,
-    issue_occurrence_facts, job_fields, merge_fact_times, merge_facts, request_facts, request_fields,
+    failure, ip_total, issue_occurrence_facts, job_fields, merge_fact_times, merge_facts, merge_ip_totals, request_facts,
+    request_fields,
 )
 from .jobs import (
-    AUTO_END, AUTO_START, CRON_KILLED_LOGGER, JOB_LOGGERS, classify_job, cron_killed_job, cron_killed_pid, cron_start,
+    AUTO_END, AUTO_START, CRON_KILLED_LOGGER, CRON_KILLED_SH_LOGGER, JOB_LOGGERS, classify_job, cron_killed_job,
+    cron_killed_pid, cron_start,
 )
 from .lines import (
-    ACCESS, ACCESS_LOGGERS, ANSI, DATEISH, EXC_LINE, HEADERS, ISSUE_LEVELS, LOGIN_MSG, SERVER_ACTION, TRACE_CALL,
-    TRACE_KEEP, TRACE_LEVELS, TRACE_LINE, TRACE_PREFIX, _DIGITS, _norm_head, _tsec, normalize, stamp_minute,
+    ACCESS, ACCESS_LOGGERS, ANSI, access_start, DATEISH, EXC_LINE, HEADERS, ISSUE_LEVELS, LOGIN_MSG, SERVER_ACTION, TRACE_CALL,
+    TRACE_KEEP, TRACE_LEVELS, TRACE_LINE, TRACE_PREFIX, _DIGITS, _norm_head, _parse_header_g, _tsec, normalize,
+    stamp_minute,
 )
 from .report import as_rows, write_report
+from .workers import (
+    DB_DOWN, DB_DOWN_EXC, DUMP_LINES, DUMP_LOGGER, EVENT_LOGGERS, GATEWAY, KILL_DURING, RESTART_GAP, SH_UNREACHABLE, Load,
+    EVENT_ISSUE, dump_message, keep_last, parse_dump, server_event,
+)
+
+
+def _last_line(raw):
+    """(seconds, its text without date, time, worker, level and database -- cut short, then whole) of a raw header line,
+    else None. The whole text is what the web app groups a kill's last line by (scan.last_key)."""
+    g = raw and _parse_header_g(raw)
+    if not g:
+        return None
+    try:
+        t = _tsec(stamp_minute(g["date"], g["time"]), g["time"], g.get("ms"))
+    except ValueError:
+        return None
+    text = "%s: %s" % (g["logger"], g["msg"].rstrip())
+    return t, text[:200], text[:2000]
+
+
+def _hms(t):
+    """HH:MM:SS of seconds since the epoch (log clock)."""
+    return "%02d:%02d:%02d" % (t // 3600 % 24, t // 60 % 60, t % 60)
 
 
 _REQ_CACHE = {}         # (method, path, 404?) -> (type, app, operation, collapsed): an access line's grouping
+
+
+def _err_during(pend, pid, lo):
+    """Did worker `pid` log an ERROR / CRITICAL since `lo` (seconds)? Its pending warnings (see _claim) are
+    (t, profile, key, facts[, ...]): key is the (level, ...) of a counted one, None for one held by a filter
+    (its level first in e[4]), False for one a filter left out (its level is e[4])."""
+    for e in (pend.get(pid) if pend else None) or ():
+        if e[0] >= lo:
+            k = e[2]
+            if (k[0] if k else e[4] if k is False else e[4][0]) != "WARNING":
+                return True
+    return False
 
 
 class Profile:
@@ -83,6 +121,7 @@ class Profile:
         self.issue_ops = {}                      # issue key -> {operation: count}: which request was running when it was logged
         self._pend = {}                          # worker -> [(time, profile, issue key)] logged since that worker's last request ended
         self._lpend = {}                         # worker -> [(time, profile, message, line)]: untimed lines, same idea
+        self._last = {}                          # worker -> the last line it logged (raw): what a killed worker did last
         self.src = {}                            # operation -> {line shape: [n, example line, runs, seconds]}: untimed lines
                                                   # logged while it ran; runs / seconds: the requests / jobs that logged it
         self.op_facts = {}                       # operation -> facts (see _fact): client IPs, sessions, raw URLs, cron ids, ...
@@ -95,7 +134,13 @@ class Profile:
         self._ifact = None                       # (profile, issue key, lines left): continuation lines still searched for facts
         self._ihold = None                       # a warning / error held back by a fact filter until its continuation lines are read
         self.clients = {}                        # client -> {minute: [requests, seconds]}: who was active when
+        self.ip_totals = {}                      # client IP -> [requests, seconds, first minute, last minute]: the
+                                                 # Filter by IP list, past the CLIENT_KEEP clients told apart above
         self.login_seen = {}                     # (login, ip, result) -> [first stamp, last stamp]
+        self.load = None                         # the whole server's work (see workers.Load): a parsed piece keeps it on one part
+        self._dump = None                        # a stack dump being read: (stamp, worker, database, [its lines])
+        self._cron_hold = {}                     # worker -> cron runs it logged, until its next request says whether they
+                                                 # ran inside it ("Run manually") or on their own (cron worker, threaded)
         self.all_levels = Counter()              # every level (DEBUG, INFO, ...) -> header lines: what the log can show at all
 
     # -- helpers ---------------------------------------------------------- #
@@ -180,6 +225,10 @@ class Profile:
                         mine[6][m] = list(v)
                     else:
                         h[0] += v[0]
+        if o.load is not None:
+            self.load = (self.load or Load()).merge(o.load)
+            if heavy:
+                self.load.merge_work(o.load)
         for db, child in o.parts.items():          # never adopt `child` itself: it may be cached and must stay as it is
             self._part(db).merge(child, heavy)
 
@@ -202,6 +251,7 @@ class Profile:
             for k, f in theirs_d.items():
                 merge_facts(mine_d.setdefault(k, {}), f)
                 merge_fact_times(mine_d[k], mine_t.setdefault(k, {}), theirs_t.get(k) or {})
+        merge_ip_totals(self.ip_totals, o.ip_totals)
         for c, h in o.clients.items():
             mine = self.clients.setdefault(c, {})
             for m, v in h.items():
@@ -223,10 +273,17 @@ class Profile:
         split = getattr(a, "split_db", False)
         pend = self._pend
         lpend = self._lpend
+        last = self._last
         ff_issue = (getattr(a, "fact_filter", None) or {}).get("issue")
         # with any filter, a warning is decided with its traceback and with the request it was logged during: one
         # logged while a filtered-out request ran goes with it (see _claim / _drop_claims)
         hold_all = bool(getattr(a, "fact_filter", None))
+        if self.load is None:
+            self.load = Load()
+        load = self.load
+        minutes = load.minutes
+        cur_min = prev_min = None                   # the minute of this header line, and of the one before
+        cur_tm = prev_tm = None                     # ... their time of day
         for raw in fh:
             self.lines += 1
             if "\x1b" in raw:
@@ -247,9 +304,18 @@ class Profile:
                         minute = stamp_minute(rec.group("date"), rec.group("time"))
                     except ValueError:                 # 2026-02-31 and friends: not a real timestamp
                         rec = None
+                    else:
+                        prev_min, prev_tm, cur_tm = cur_min, cur_tm, rec.group("time")
+                        if minute != cur_min:          # a log line in this minute, any database: no silence
+                            cur_min = minute
+                            minutes.add(minute)
             if rec is None:
                 # traceback / continuation / blank line
                 if self._skip:                     # belongs to a header outside the time window
+                    continue
+                if self._dump is not None:         # a stack dump: read at the next header (see _end_dump)
+                    if len(self._dump[3]) < DUMP_LINES:
+                        self._dump[3].append(raw)
                     continue
                 if split:                          # belongs to the database of the last header
                     c = self._cur or self._part("-")
@@ -284,6 +350,8 @@ class Profile:
                 if self._expect_exc is not None or self._last_issue is not None:
                     em = EXC_LINE.match(raw.strip())
                     if em:
+                        if em.group("exc").endswith(DB_DOWN_EXC):   # the database could not be reached
+                            load.down_mark("db", minute)
                         if self._expect_exc is not None:
                             self._expect_exc.exceptions[em.group("exc")] += 1
                             self._expect_exc = None
@@ -300,6 +368,8 @@ class Profile:
             self._last_issue = self._ifact = self._iocc = self._expect_exc = None
             if self._ihold is not None:
                 self._release_issue()
+            if self._dump is not None:
+                self._end_dump(load)
             db = db or "-"
             if db == "?" or db == "None":          # Odoo prints these when a line has no database
                 db = "-"
@@ -324,8 +394,34 @@ class Profile:
             hh[hname] = hh.get(hname, 0) + 1
             if db != "-":
                 tgt.dbs[db] += 1
-            if logger == CRON_KILLED_LOGGER and level == "ERROR":
+            if level == "ERROR" and (logger == CRON_KILLED_LOGGER or logger == CRON_KILLED_SH_LOGGER):
                 self._cron_killed(logger, msg, minute, tm, ms, raw, stamp)
+            if logger == DUMP_LOGGER and not msg.strip():    # dumpstacks: what every thread is doing, read at the next header
+                self._dump = (stamp, proc or "?", db, [])
+            ev = None
+            if logger in EVENT_LOGGERS:                     # the server's own life: whatever the database
+                if logger == "odoo.sh" and msg.startswith(SH_UNREACHABLE):
+                    load.down_mark("platform", minute)
+                ev = server_event(logger, msg)
+                if ev:
+                    if level not in ISSUE_LEVELS:          # a kill logged at INFO still counts as an error
+                        level = EVENT_ISSUE.get(ev[0], level)
+                    wpid = ev[1] or proc or "?"
+                    if ev[0] == "kill":
+                        ln = _last_line(last.get(wpid))
+                        load.event(stamp, "kill", wpid, db, msg, self._during(wpid), ln[2] if ln else "")
+                    else:
+                        load.event(stamp, ev[0], wpid, db, msg)
+                    if ev[0] == "kill":                     # its request died with it: what it logged goes with the kill
+                        for e in pend.pop(wpid, ()):
+                            self._settle(e, False)
+                        lpend.pop(wpid, None)
+                    if ev[0] == "restart" and prev_min is not None:
+                        t0, t1 = _tsec(prev_min, prev_tm, None), _tsec(minute, tm, None)
+                        if t1 - t0 >= RESTART_GAP:          # the log went quiet before it: down (a reload is not)
+                            load.restarts.append((t0, t1))
+            if ev is None or ev[0] != "kill":               # the worker's last line, for its kill (a worker's own
+                last[proc] = raw                            # "limit reached" line is not what it was doing)
             if (a.db and db != a.db) or (exclude and db in exclude):
                 tgt.filtered += 1
                 continue
@@ -336,6 +432,8 @@ class Profile:
             pid = proc or "?"
             al = tgt.all_levels
             al[level] = al.get(level, 0) + 1
+            if level in ISSUE_LEVELS and DB_DOWN.search(msg, 0, 300):
+                load.down_mark("db", minute)
             if level in ISSUE_LEVELS and (hold_all or ff_issue and (level, logger, _norm_head(msg)) in ff_issue):
                 # filtered: whether it counts depends on its traceback too, so decide at the next header
                 self._ihold = (tgt, level, logger, msg, stamp, pid, _tsec(minute, tm, ms), [], {"exc": "", "sa": ""})
@@ -348,33 +446,47 @@ class Profile:
                 # is logged when the request ends, so it can claim everything logged during its lifetime.
                 occ = self._iocc = {}                       # what this one names: the request it ran in inherits it
                 _detail_facts(occ, msg[:2000])
-                pl = pend.setdefault(pid, [])
-                pl.append((_tsec(minute, tm, ms), tgt, ikey, occ))
-                if len(pl) > 200:
-                    del pl[:100]
+                if ev is None or ev[0] != "kill":           # a worker's own "limit reached" is not what it was doing
+                    pl = pend.setdefault(pid, [])
+                    pl.append((_tsec(minute, tm, ms), tgt, ikey, occ, msg[:200]))   # (its text: what a killed worker was doing)
+                    if len(pl) > 200:
+                        del pl[1:101]                       # the first stays: what its request started with
 
             if logger in ACCESS_LOGGERS or logger.endswith(".werkzeug"):
                 f = tgt.formats
                 fk = "access: odoo.http.server (19.4+)" if logger == "odoo.http.server" else "access: werkzeug (17.0-19.0)"
                 f[fk] = f.get(fk, 0) + 1
+                t = _tsec(minute, tm, ms)
+                if pid in self._cron_hold:                  # its cron runs ran inside this request, or on their own
+                    self._release_crons(pid, (access_start(msg, t) or float("-inf"))
+                                        if "ir.cron/method_direct_trigger" in msg else None, load)
                 tgt._request(msg, tm[:2] if want_hours else None, pid, minute,
-                             _tsec(minute, tm, ms) if pend.get(pid) or lpend.get(pid) else 0.0, pend, lpend, raw, stamp)
+                             t if pend.get(pid) or lpend.get(pid) else 0.0, pend, lpend, raw, stamp, load, t)
                 continue
 
-            if logger.endswith(JOB_LOGGERS):                # cron / automation / module loading
+            if logger.endswith(JOB_LOGGERS):                # cron / automation / module loading / shutdown
                 job = classify_job(logger, msg)
                 if job and job[0] == "cron":
                     self._cron_runs.pop(pid, None)          # ended: its worker was not killed
                     self._cron_first.setdefault(pid, _tsec(minute, tm, ms))
                 elif not job and logger.endswith("ir_cron"):
                     cs = cron_start(msg)
+                    if cs and pid in self._cron_hold:       # another run starts: the ones before ran on their own
+                        self._release_crons(pid, None, load)
                     if cs:
                         t = _tsec(minute, tm, ms)
                         self._cron_runs[pid] = (tgt,) + cs + (t, db)
                         self._cron_first.setdefault(pid, t)
                 if job:
                     tgt.formats[job[5]] += 1
-                    tgt._job(job[:5], minute, pid, _tsec(minute, tm, ms) if pend.get(pid) or lpend.get(pid) else 0.0,
+                    t = _tsec(minute, tm, ms)
+                    if job[0] == "cron":                    # "Run manually" or not: this worker's next request says (see
+                        self._cron_hold.setdefault(pid, []).append(   # _release_crons); what it logged so far goes with it
+                            (tgt, job, minute, t, msg, raw, stamp, pend.pop(pid, None), lpend.pop(pid, None), db))
+                        continue
+                    if job[0] == "cron":
+                        load.cron_run(pid, t, job[3], db)
+                    tgt._job(job[:5], minute, pid, t if pend.get(pid) or lpend.get(pid) else 0.0,
                              pend, lpend, raw, stamp, job[6])
                     continue
                 if logger.endswith("base_automation"):      # time-based rules: pair "Starting" with "done"
@@ -384,7 +496,7 @@ class Profile:
                 pl = lpend.setdefault(pid, [])                 # waits for the request / job this worker is running
                 pl.append((_tsec(minute, tm, ms), tgt, msg, raw))
                 if len(pl) > 100:
-                    del pl[:50]
+                    del pl[1:51]                            # the first stays: what its request started with
 
             if want_events:
                 tgt._event(logger, level, msg, pid)
@@ -396,10 +508,78 @@ class Profile:
                     tgt._pending_login[pid] = (lm.group("res"), lm.group("login"))
         if self._ihold is not None:
             self._release_issue()
+        if self._dump is not None:
+            self._end_dump(load)
+        for pid in list(self._cron_hold):           # no request came after them in this piece: runs of their own
+            self._release_crons(pid, None, load)
+        for pid in set(pend) | set(lpend):          # what each worker logged after its last request, still unclaimed:
+            ts = [e[0] for e in pend.get(pid) or ()] + [e[0] for e in lpend.get(pid) or ()]   # a kill in a later piece
+            lines = self._during(pid) if ts else ()                                            # may need it
+            if lines:
+                load.tails.append((pid, min(ts), max(ts), lines))
+        for pid, raw in self._last.items():         # each worker's last line: a kill in a later piece shows it
+            ln = _last_line(raw)
+            if ln is not None and pid is not None:
+                load.last(pid, *ln)
         for lst in pend.values():                   # never claimed: logged outside any request of this piece
             for e in lst:
                 self._settle(e, False)
             lst.clear()
+
+    def _end_dump(self, load):
+        """A stack dump read to its end: one "dump" event per thread that served a database (see workers.parse_dump)."""
+        stamp, pid, db, lines = self._dump
+        self._dump = None
+        for tdb, uid, url, qt, pt, frames, idle in parse_dump(lines):
+            load.event(stamp, "dump", pid, tdb if tdb not in ("n/a", "None") else db, dump_message(url, uid, qt, pt, idle), frames)
+
+    def _release_crons(self, pid, manual, load):
+        """The cron runs worker `pid` logged before this request (or before the end of the piece): run from it ("Run
+        manually": the request is timed already, so they and what was logged before them are lines logged during it)
+        or on their own (a cron worker, or a threaded server): booked as cron runs, claiming what their worker logged
+        before them (set aside when they were held, so nothing logged after them mixes in). manual: when the "Run
+        manually" request began (the runs started since are its own; a threaded server's earlier ones are not), else
+        None."""
+        pend, lpend = self._pend, self._lpend
+        for tgt, job, minute, t, msg, raw, stamp, held_p, held_l, db in self._cron_hold.pop(pid):
+            if manual is not None and t - job[3] >= manual - 1.0:
+                if held_p:
+                    pend[pid] = held_p + pend.get(pid, [])
+                if held_l:
+                    lpend[pid] = held_l + lpend.get(pid, [])
+                lpend.setdefault(pid, []).append((t, tgt, msg, raw))
+                continue
+            load.cron_run(pid, t, job[3], db)
+            tgt._job(job[:5], minute, pid, t if held_p or held_l else 0.0, {pid: held_p} if held_p else {},
+                     {pid: held_l} if held_l else {}, raw, stamp, job[6])
+
+    def _during(self, pid):
+        """What worker `pid` logged since its last request ended: the request it is killed in now never ends, so
+        these are all that tell what it was doing. Each distinct line once, in the order first logged (the first
+        KILL_DURING), as "HH:MM:SS text", or "HH:MM:SS → HH:MM:SS ×n text" when it came again: a line repeated
+        hundreds of times must not push out the one that says what started it."""
+        lines = []
+        for t, _c, msg, raw in self._lpend.get(pid) or ():
+            head = raw.split(" ", 5)
+            lines.append((t, (head[5] if len(head) > 5 else msg).rstrip()[:200]))
+        for e in self._pend.get(pid) or ():
+            k = e[2] if isinstance(e[2], tuple) else e[4][:3] if e[2] is None else None
+            if k:
+                text = e[4] if isinstance(e[2], tuple) and len(e) > 4 else e[4][2] if e[2] is None else k[2]
+                lines.append((e[0], "%s %s: %s" % (k[1], k[0], text[:160])))
+        ln = _last_line(self._last.get(pid))
+        if ln is not None and not any(abs(t - ln[0]) < 0.001 for t, _ in lines):
+            lines.append(ln[:2])                        # the last line it logged (its last request's, often), always
+        seen = {}
+        for t, text in sorted(lines):
+            got = seen.get(text)
+            if got is None:
+                seen[text] = [t, t, 1]
+            else:
+                got[1], got[2] = t, got[2] + 1
+        first = keep_last(sorted(seen.items(), key=lambda kv: kv[1][0]), KILL_DURING)
+        return [("%s → %s ×%d %s" % (_hms(a), _hms(b), n, text)) if n > 1 else "%s %s" % (_hms(a), text)
+                for text, (a, b, n) in first]
 
     def _settle(self, e, during):
         """A deferred warning (pending entry with no key yet) that no request will keep or drop any more:
@@ -426,7 +606,7 @@ class Profile:
         pl = self._pend.setdefault(pid, [])
         if (own and not _facts_ok(own, have)) or (xp and not xp(issue_fields(level, logger, tpl, msg, have))):
             tgt.filtered += 1
-            pl.append((t, tgt, False, have))            # not counted, but its request still logged what it names
+            pl.append((t, tgt, False, have, level))     # not counted, but its request still logged what it names (and failed)
         else:
             pl.append((t, tgt, None, have, (level, logger, msg, stamp, more, client, found)))   # decided by its request (_claim)
         if len(pl) > 200:
@@ -528,8 +708,10 @@ class Profile:
             return
         tgt, name, cid, t0, db = run
         self._cron_done.append((wpid, db, name, cid, t0, t, raw, stamp))
-        job = cron_killed_job(name, cid, max(0.0, t - t0))
+        job = cron_killed_job(name, cid, max(0.0, t - t0), msg)
         tgt.formats[job[5]] += 1
+        if self.load is not None:
+            self.load.cron_run(wpid, t, job[3], db)
         tgt._job(job[:5], minute, wpid, t, self._pend, self._lpend, raw, stamp, job[6])
 
     def _claim(self, pid, det, t_end, span, pend, lpend=None, ip=None, session="-", seconds=None):
@@ -599,12 +781,13 @@ class Profile:
         fam, app, det, seconds, nq = job
         ff = getattr(self.a, "fact_filter", None)
         logged = self._logged_facts(pid, t_end, seconds, pend, lpend) if fam == "cron" else {}
+        err = fam == "cron" and bool(t_end) and _err_during(pend, pid, t_end - seconds - 1.0)
         if ff:
             have = dict(logged, **{F_DUR: seconds})
             for slot, v in facts:
                 have.setdefault(slot, set()).add(v)
             xp = extra_pred(self.a)
-            if not _op_filter_ok(ff, fam, app, det, have) or (xp and not xp(job_fields(fam, app, det, seconds, nq, facts, logged))):
+            if not _op_filter_ok(ff, fam, app, det, have) or (xp and not xp(job_fields(fam, app, det, seconds, nq, facts, logged, err))):
                 self.filtered += 1
                 if fam == "cron":
                     self._drop_claims(pid, pend, lpend, t_end, seconds)
@@ -618,8 +801,11 @@ class Profile:
                 _fact_time(f, t, slot, v, seconds)
         b = self.det[det]
         b.add(0.0, 0.0, nq, False, self.rng, seconds)
+        fail = failure(None, err, facts)
+        if fail:
+            b.fail(minute, fail)
         if raw is not None:
-            b.note(stamp, raw, seconds, False)
+            b.note(stamp, raw, seconds, bool(fail))
         self.det[det].hist_add(minute, 0.0, 0.0, seconds)      # one run, same as any other operation's occurrence
         self.det_fam[det] = fam
         self.det_app[det] = app
@@ -660,7 +846,7 @@ class Profile:
         return key, e
 
     # -- request line ----------------------------------------------------- #
-    def _request(self, msg, hour, pid, minute, t_end=0.0, pend=None, lpend=None, raw=None, stamp=None):
+    def _request(self, msg, hour, pid, minute, t_end=0.0, pend=None, lpend=None, raw=None, stamp=None, load=None, t=0.0):
         m = ACCESS.match(msg)
         if not m:
             self.access_bad += 1
@@ -694,14 +880,19 @@ class Profile:
             collapsed = bool("?" in path or _DIGITS.search(path) or "<" in det or "…" in det or "/*" in det)   # ids / tokens / a query
             cls = _REQ_CACHE[key] = (fam, app, det, collapsed)
         fam, app, det, collapsed = cls
+        if load is not None:                                # the server's work, whatever the filters keep (see workers)
+            load.call(pid, t, qt + ot, fam, True, minute)
+            if status in GATEWAY:
+                load.down_mark("gateway", minute)
         is_err = status[0] == "5"
         ip, session = m.group("ip", "ident")
         ff = self._ff
         logged = self._logged_facts(pid, t_end, span, pend, lpend) if t_end else {}
+        err = bool(t_end) and _err_during(pend, pid, t_end - span - 1.0)
         if ff:
             xp = extra_pred(self.a)
             if not _op_filter_ok(ff, fam, app, det, dict(request_facts(ip, session, path, collapsed, qt + ot), **logged)) or \
-                    (xp and not xp(request_fields(fam, app, det, status, method, qt, ot, nq, ip, session, path, logged))):
+                    (xp and not xp(request_fields(fam, app, det, status, method, qt, ot, nq, ip, session, path, logged, err))):
                 self.filtered += 1
                 self._drop_claims(pid, pend, lpend, t_end, span)
                 self._pending_login.pop(pid, None)          # its login line goes with it, not to the worker's next login
@@ -720,10 +911,14 @@ class Profile:
             _fact_time(f, t, F_URL, path[:FACT_LEN], secs)
         if fam not in ("assets", "probe"):
             self._client(ip if session == "-" else ip + " " + session, minute, qt + ot)
+            ip_total(self.ip_totals, ip, minute, qt + ot)
         d = self.det[det]
         d.add(qt, ot, nq, is_err, self.rng)
+        fail = failure(status, err)
+        if fail:
+            d.fail(minute, fail)
         if raw is not None:
-            d.note(stamp, raw, qt + ot, is_err)
+            d.note(stamp, raw, qt + ot, bool(fail))
         d.hist_add(minute, qt, ot)
         d.st[status] = d.st.get(status, 0) + 1
         if det not in self.det_fam:

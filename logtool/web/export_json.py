@@ -26,10 +26,16 @@ EXPORT_NOTE = ("Database names, uploaded file names, and raw log-line samples ar
 EXPORT_FIELDS = {
     "timestamps": "The log's own clock, no time zone. 'first' / 'last' / '*_seen' are YYYY-MM-DDTHH:MM[:SS].",
     "hist": "Timelines. hist.base is the bucket size in minutes; hist.all and each hist.ops[].hist are "
-            "[[bucket start (minutes since 1970-01-01), runs, sql s, python s, job s], ...], buckets with nothing "
+            "[[bucket start (minutes since 1970-01-01), runs, sql s, python s, job s, failed runs], ...], buckets with nothing "
             "left out. Every cron / automation / module-load operation has one, plus the busiest operations.",
+    "server": "stats.server and hist.events are the whole server's, every database of the files (workers are shared): "
+              "stats.server.capacity is the most worker processes that ended a call in one minute (none: a threaded "
+              "server), peak the most HTTP calls in flight at once, busy_s the HTTP workers' busy seconds; hist.events "
+              "is [time, kind (restart, modules, kill, recycle), worker, '', message].",
     "rows": "One per operation (request pattern, cron, automation rule), whole selection. first_seen / last_seen "
-            "and active_minutes say when it ran; facts lists what grouping collapsed.",
+            "and active_minutes say when it ran; facts lists what grouping collapsed. fails / fail_pct: the calls that "
+            "failed (an HTTP 5xx, a 4xx other than 404, an ERROR logged while it ran, a cron / automation run that "
+            "failed or was killed); stats.fail_causes counts them by cause.",
     "facts": "Per row / message: [{detail, values: [[value, count] or [value, count, [logins from that ip]]], "
              "distinct, other_n, total}], most frequent first. details: 'client IP', 'session' (Odoo 19.4+), 'URL' "
              "(the raw path, when ids or a query were collapsed), 'cron id', 'status', 'remaining', 'rule id', "
@@ -128,9 +134,11 @@ def export(exclude_db, exclude_file, interval, flt=NOFILT):
         timeline = _timeline_for(prof)
         have = {o["operation"] for o in timeline["ops"]}
         jobs = [{"family": prof.det_fam.get(k, ""), "app": prof.det_app.get(k, ""), "operation": k,
-                 "hist": _rebin(b.hist, timeline["base"])}
+                 "hist": _rebin(b.hist, timeline["base"], b.fh)}
                 for k, b in prof.det.items() if prof.det_fam.get(k) in olp.JOB_KINDS and k not in have]
-        timeline = dict(timeline, ops=[_scrub_timeline_op(o, secrets) for o in timeline["ops"] + jobs])
+        timeline = dict(timeline, ops=[_scrub_timeline_op(o, secrets) for o in timeline["ops"] + jobs],
+                        events=[[e[0], e[1], e[2], "", _scrub(e[4], secrets)] + ([[_scrub(x, secrets) for x in e[5]]] if len(e) > 5 else [])
+                                for e in timeline["events"]])
         rows = []
         for r in _op_rows(prof):
             first, last, active = _span(prof.det[r["operation"]])

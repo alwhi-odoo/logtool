@@ -17,8 +17,20 @@ def _thin(sample, k):
     return array.array("d", sample[::step])
 
 
+def _sum_into(mine, theirs):
+    """{key: count} `theirs` added into `mine` (None: nothing yet); returns the result."""
+    if not theirs:
+        return mine
+    if mine is None:
+        return dict(theirs)
+    for k, v in theirs.items():
+        mine[k] = mine.get(k, 0) + v
+    return mine
+
+
 class Bucket:
-    __slots__ = ("n", "sql", "py", "unsplit", "nq", "mx", "errors", "sample", "seen", "hist", "st", "pc", "ex")
+    __slots__ = ("n", "sql", "py", "unsplit", "nq", "mx", "errors", "sample", "seen", "hist", "st", "pc", "ex",
+                 "fails", "fh", "fc")
 
     RESERVOIR = 20000
     LINE_MAX = 400          # longest example log line kept
@@ -48,6 +60,22 @@ class Bucket:
         self.sample = array.array("d")   # reservoir of total times, for percentiles (8 bytes each, not a float object)
         self.seen = 0
         self.ex = None        # example log lines: {"first": (stamp, line), "slow": (seconds, stamp, line), "err": (stamp, line)}
+        self.fails = 0        # failed calls (see facts.failure); rare, so kept apart from hist:
+        self.fh = None        # {minute: failed calls}
+        self.fc = None        # {cause: calls}; a call can have several causes
+
+    def fail(self, minute, causes):
+        """One of the calls failed, for these causes (see facts.failure)."""
+        self.fails += 1
+        fh = self.fh
+        if fh is None:
+            fh = self.fh = {}
+        fh[minute] = fh.get(minute, 0) + 1
+        fc = self.fc
+        if fc is None:
+            fc = self.fc = {}
+        for c in causes:
+            fc[c] = fc.get(c, 0) + 1
 
     def note(self, stamp, raw, t, is_err):
         """Keep real log lines of this operation to show as examples: the first one, the slowest and the first failing one."""
@@ -75,11 +103,14 @@ class Bucket:
         self.unsplit += o.unsplit
         self.nq += o.nq
         self.errors += o.errors
+        self.fails += o.fails
+        self.fc = _sum_into(self.fc, o.fc)
         mine_seen, self.seen = self.seen, self.seen + o.seen
         self.mx = max(self.mx, o.mx)
         if full:
             for k, v in o.st.items():
                 self.st[k] = self.st.get(k, 0) + v
+            self.fh = _sum_into(self.fh, o.fh)
             mine, h = self.hist, o.hist
             if isinstance(h, PackedHist):                # (the usual case: a parsed chunk's) read in place
                 vs = h.vals
@@ -144,6 +175,8 @@ class Bucket:
             out.unsplit += b.unsplit
             out.nq += b.nq
             out.errors += b.errors
+            out.fails += b.fails
+            out.fc = _sum_into(out.fc, b.fc)
             out.seen += b.seen
             if b.mx > out.mx:
                 out.mx = b.mx
@@ -219,7 +252,12 @@ class PackedHist:
 
 
 def _pack(p):
-    """Pack what a parsed piece holds per minute (see PackedHist), now that nothing will be added to it."""
+    """Pack what a parsed piece holds per minute (see PackedHist), now that nothing will be added to it. Its
+    server load (workers.Load) is finished and goes to one of its parts, which is all a piece is kept as."""
+    if p.load is not None and p.load.rows is None:
+        p.load.finish()
+        if p.parts:
+            p.parts["-" if "-" in p.parts else min(p.parts)].load, p.load = p.load, None
     for prof in [p] + list(p.parts.values()):
         for buckets in (prof.det, prof.hours):
             for b in buckets.values():

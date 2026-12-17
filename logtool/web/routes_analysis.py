@@ -10,13 +10,15 @@ from flask import jsonify, request
 
 from .. import profiler as olp
 from .analysis import analyze, timeline
-from .details import cron_requests, detail, issue_detail, request_durations
+from .details import clients, cron_requests, detail, issue_detail, request_durations
 from .domain_state import domain_state
 from .loading import _load_pending
 from .reqargs import _ff_arg, _interval_arg, _issue_key_arg, _pins_arg, _prepare_filter
+from .selection import _select
 from .server import app
 from .slowq_detail import op_slowq, slowq_detail, slowq_running
 from .state import FILES, LOCK, NONE_DB, NoData
+from .workers import cron_days, workers
 
 
 @app.get("/api/detail")
@@ -64,12 +66,24 @@ def api_timeline():
             raise NoData("issues must be a list of [level, logger, message]")
         return jsonify(timeline(set(request.args.getlist("exclude_db")), set(request.args.getlist("exclude_file")),
                                 _interval_arg(), _ff_arg(),
-                                [tuple(k) for k in keys[:50]], frozenset(request.args.getlist("pin_op")[:200])))
+                                [tuple(k) for k in keys[:50]], frozenset(request.args.getlist("pin_op")[:200]),
+                                _interval_arg("from2", "to2")))
     except NoData as e:
         return jsonify({"error": str(e)}), 400
     except Exception as e:                                   # a bad log must not kill the server
         logging.getLogger("logtool").exception("timeline failed")
         return jsonify({"error": "%s: %s" % (type(e).__name__, e)}), 500
+
+
+@app.get("/api/clients")
+def api_clients():
+    """What each client IP of the selection did: the "Filter by IP" statistic (see details.clients)."""
+    try:
+        _prepare_filter(_ff_arg())
+        return jsonify(clients(set(request.args.getlist("exclude_db")), set(request.args.getlist("exclude_file")),
+                               _interval_arg(), _ff_arg()))
+    except NoData as e:
+        return jsonify({"error": str(e)}), 400
 
 
 @app.get("/api/request_durations")
@@ -142,15 +156,25 @@ def api_domain_get():
             view = json.loads(request.args.get("view") or "null")
         except ValueError:
             raise NoData("view must be JSON")
-        flt, interval = _ff_arg(), _interval_arg()
+        flt, interval, compare = _ff_arg(), _interval_arg(), _interval_arg("from2", "to2")
+        try:
+            event = json.loads(request.args.get("event") or "null")
+        except ValueError:
+            raise NoData("event must be JSON")
+        kill_last, sq_table = request.args.getlist("kill_last"), request.args.getlist("sq_table")
         with LOCK:
             files = [FILES[i]["name"] for i in request.args.getlist("exclude_file") if i in FILES]
+            try:                                 # every database of the selected files: the domain names those kept
+                all_dbs = [None if d == NONE_DB else d for d, _ in _select(set(), set(request.args.getlist("exclude_file")), False)[2]]
+            except NoData:
+                all_dbs = None
         dbs = [None if d == NONE_DB else d for d in request.args.getlist("exclude_db")]
         facts = [(by, name, {k: sorted(v) for k, v in want.items()})
                  for by, rows in (flt[1] or {}).items() if by not in ("extra", "client") for name, want in rows.items()]
         return jsonify({"domain": olp.dom_render(files, dbs, interval, facts, (flt[1] or {}).get("extra"),
                                                  view if isinstance(view, dict) else None,
-                                                 (flt[1] or {}).get("client", {}).get(olp.F_IP, ()))})
+                                                 (flt[1] or {}).get("client", {}).get(olp.F_IP, ()), compare, event,
+                                                 kill_last, sq_table, all_dbs)})
     except (NoData, olp.DomainError) as e:
         return jsonify({"error": str(e)}), 400
     except (TypeError, KeyError, AttributeError, RecursionError) as e:       # a view of the wrong shape
@@ -185,4 +209,30 @@ def api_analyze():
         return jsonify({"error": str(e)}), 400
     except Exception as e:                                   # a bad log must not kill the server
         logging.getLogger("logtool").exception("analysis failed")
+        return jsonify({"error": "%s: %s" % (type(e).__name__, e)}), 500
+
+
+@app.get("/api/cron_days")
+def api_cron_days():
+    """Every database's successful and failed cron runs per day, over the selected files and time interval (see
+    web/workers.py)."""
+    try:
+        return jsonify(cron_days(set(request.args.getlist("exclude_file")), _interval_arg()))
+    except NoData as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:                                   # a bad log must not kill the server
+        logging.getLogger("logtool").exception("cron days failed")
+        return jsonify({"error": "%s: %s" % (type(e).__name__, e)}), 500
+
+
+@app.get("/api/workers")
+def api_workers():
+    """The whole server's workers over the selected files and time interval (see web/workers.py)."""
+    try:
+        return jsonify(workers(set(request.args.getlist("exclude_db")), set(request.args.getlist("exclude_file")),
+                               _interval_arg(), request.args.get("cron") == "1"))
+    except NoData as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:                                   # a bad log must not kill the server
+        logging.getLogger("logtool").exception("workers failed")
         return jsonify({"error": "%s: %s" % (type(e).__name__, e)}), 500

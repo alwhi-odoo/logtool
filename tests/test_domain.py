@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 
-from support import FF_LOG, OP, _ff, _post_domain, analyze, case, upload
+from support import FF_LOG, LINE, OP, RPC, _ff, _post_domain, analyze, case, upload
 
 from logtool import parser
 from logtool import profiler as olp
@@ -19,7 +19,7 @@ def test_domain_round_trips_the_apps_filters(c):
          _ff(("operation", OP, {"client IP": ["10.0.0.2"]}), ("issue", ["WARNING", "odoo.models", "Order # is odd"], {"Order #": ["17"]})))
     text = c.get("/api/domain" + q + "&xd=" + __import__("urllib.parse").parse.quote('[["http_status", ">=", 500]]')).get_json()["domain"]
     assert '"|", ["operation", "!=", "%s"], ["client IP", "in", ["10.0.0.2"]]' % OP in text, text
-    assert '["database", "not in", [false]]' in text and '["http_status", ">=", 500]' in text, text
+    assert '["database", "=", "mydb"]' in text and '["http_status", ">=", 500]' in text, text   # the databases kept, not those left out
     s, d = _post_domain(c, text)
     st = d["state"]
     assert s == 200 and st["exclude_db"] == [] and st["interval"] == [w[0], w[0] + 600], d
@@ -36,7 +36,12 @@ def test_domain_round_trips_the_apps_filters(c):
     assert OP not in {r["operation"] for r in j["view"]["rows"]}
     empty = _post_domain(c, "[]")[1]["state"]
     assert {k: v for k, v in empty.items() if k != "view"} == {"exclude_file": [], "exclude_db": [], "interval": None,
-                                                              "ip": [], "ff": [], "xd": None}
+                                                              "compare": None, "ip": [], "events": [], "kill_last": [], "sq_table": [], "ff": [], "xd": None}
+    text = c.get("/api/domain?kill_last=x%3A%20y&kill_last=call_kw%20a.b").get_json()["domain"]
+    assert '["kill_last", "in", ["x: y", "call_kw a.b"]]' in text, text                   # the kills narrowed by their last line
+    assert _post_domain(c, text)[1]["state"]["kill_last"] == ["x: y", "call_kw a.b"]
+    assert _post_domain(c, '[["kill_last", "=", "call_kw a.b"]]')[1]["state"]["kill_last"] == ["call_kw a.b"]
+    assert _post_domain(c, '[["kill_last", ">", 1]]')[0] == 400
     assert empty["view"]["total"] == {"bars": ["requests"], "lines": ["avg_ms"]} and empty["view"]["bucket"] == "auto"
 
 
@@ -47,8 +52,8 @@ def test_domain_carries_the_whole_view(c):
     view = {"items": [{"operation": OP, "bars": ["requests", "total_ms.sql"], "lines": ["avg_ms.py"]},
                       {"search": "Stock", "bars": [], "lines": ["requests"]},
                       {"issue": ["WARNING", "odoo.models", "Order # is odd"], "bars": ["requests"], "lines": []}],
-            "total": {"bars": ["total_ms"], "lines": []}, "bucket": 5, "fit": False, "focus": [1789391100, 1789392900],
-            "timezone": "Europe/Brussels", "table": {"group": "app", "search": "stock", "sort": ["calls", "asc"], "hidden_columns": ["p95_s"]},
+            "total": {"bars": ["total_ms"], "lines": ["fails"]}, "bucket": 5, "fit": False, "focus": [1789391100, 1789392900],
+            "timezone": "Europe/Brussels", "markers": ["kill", "recycle"], "table": {"group": "app", "search": "stock", "sort": ["calls", "asc"], "hidden_columns": ["p95_s"]},
             "errors": {"level": "warnings", "search": "odd"}, "panels_hidden": ["errors"]}
     r = c.get("/api/domain?view=" + quote(__import__("json").dumps(view))).get_json()
     text = r["domain"]
@@ -61,10 +66,30 @@ def test_domain_carries_the_whole_view(c):
     assert items_only["total"] == {"bars": [], "lines": []} and items_only["items"][0]["lines"] == ["avg_ms"]
     for bad in ('[["chart.item", "=", {"issue": ["W", "l", "m"], "lines": ["avg_ms"]}]]', '[["chart.bucket", "=", 7]]',
                 '["|", ["chart.fit", "=", true], ["kind", "=", "job"]]', '[["chart.focus", ">=", "2026-09-14 13:00:00"]]',
-                '[["table.sort", "=", ["nope", "asc"]]]', '[["chart.fit", "in", [true]]]'):
+                '[["table.sort", "=", ["nope", "asc"]]]', '[["chart.fit", "in", [true]]]', '[["chart.markers", "=", ["boom"]]]',
+                '[["chart.item", "=", {"app": "stock", "bars": ["busy_avg"]}]]'):
         s, d = _post_domain(c, bad)
         assert s == 400, (bad, d)
     assert c.get("/api/domain?view=" + quote('{"bucket": 7}')).status_code == 400
+
+
+@case
+def test_domain_carries_the_compared_interval(c):
+    import json
+    from urllib.parse import quote
+    upload(c, "f.log", FF_LOG)
+    w = analyze(c)[1]["window"]
+    q = "?from=%d&to=%d&from2=%d&to2=%d" % (w[0], w[0] + 300, w[0] + 1200, w[0] + 1500)
+    text = c.get("/api/domain" + q + "&view=" + quote(json.dumps({"items": []}))).get_json()["domain"]
+    assert '["compare", ">=", ' in text, text
+    st = _post_domain(c, text)[1]["state"]
+    assert st["interval"] == [w[0], w[0] + 300] and st["compare"] == [w[0] + 1200, w[0] + 1500], st
+    assert "compare" not in c.get("/api/domain?from2=1&to2=5").get_json()["domain"]       # no A: nothing to compare with
+    for bad in ('[["compare", ">=", "2026-09-14 13:00:00"], ["compare", "<", "2026-09-14 14:00:00"]]',   # no time interval
+                '[["time", ">=", "2026-09-14 13:00:00"], ["compare", ">=", "2026-09-14 13:20:00"]]',    # one bound
+                '[["time", ">=", "2026-09-14 13:00:00"], "|", ["compare", ">=", "2026-09-14 13:20:00"], ["kind", "=", "job"]]',
+                '[["compare", "=", "2026-09-14 13:20:00"]]'):
+        assert _post_domain(c, bad)[0] == 400, bad
 
 
 @case
@@ -128,3 +153,22 @@ def test_numeric_fields_need_numbers(c):
             continue
         raise AssertionError("accepted %r" % (bad,))
     assert olp.dom_tree([["duration", ">", "2"]]) is not None
+
+
+@case
+def test_domain_names_the_databases_kept_not_those_left_out(c):
+    db = lambda n: b"2026-09-14 13:05:0%d,000 4242 INFO %s odoo.modules.loading: loading\n" % (n, b"db%d" % n)   # noqa: E731
+    upload(c, "m.log", b"".join(db(n) for n in range(1, 6)) + RPC % b"0.2")
+    analyze(c)
+    text = c.get("/api/domain?" + "&".join("exclude_db=db%d" % n for n in (1, 2, 3))).get_json()["domain"]
+    assert '["database", "in", ["db4", "db5", "mydb"]]' in text and "not in" not in text, text
+    st = _post_domain(c, text)[1]["state"]
+    assert st["exclude_db"] == ["db1", "db2", "db3"], st                     # it reads back as the same selection
+
+
+@case
+def test_the_workers_slow_queries_and_events_panels_of_an_older_domain_are_read_and_dropped(c):
+    upload(c, "f.log", LINE)
+    analyze(c)
+    st = _post_domain(c, '[["panels.hidden", "=", ["workers", "slow_queries", "events", "errors"]]]')[1]["state"]
+    assert st["view"]["panels_hidden"] == ["errors"], st

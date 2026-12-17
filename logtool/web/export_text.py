@@ -9,10 +9,10 @@ from . import state
 from .. import profiler as olp
 from .analysis import analyze
 from .details import _facts_view
-from .results import NICE_MIN, _rebin, _timeline_base
+from .results import NICE_MIN, _rebin, _timeline_total
 from .selection import _carried, _check_on_disk, _heavy, _pieces, _prof_for, _select
 from .state import LOCK, NOFILT, NONE_DB, NoData
-from .util import _iso
+from .util import _iso, _secs
 
 
 TEXT_BARS = 60          # Export text: at most this many histogram buckets (one line each), ...
@@ -44,7 +44,7 @@ def export_text(exclude_db, exclude_file, interval, flt=NOFILT):
         prof = _heavy(_prof_for(inc, ids, excl, iv, flt))
         prof0 = _heavy(_prof_for(inc, ids, excl, iv)) if flt[0] else prof
         rows = [(r, _facts_view(prof, prof0, "operation", r["operation"], flt)) for r in prof.as_rows(("operation",))]
-        per_min = _timeline_base(prof)["total"]
+        per_min = _timeline_total(prof)[0]
         files = [(f["id"], f["name"], f["path"]) for f in inc]
     out = []
     w = out.append
@@ -67,9 +67,10 @@ def export_text(exclude_db, exclude_file, interval, flt=NOFILT):
     # every operation, with the details behind the grouping (the values its operation name collapses)
     w("OPERATIONS (%s, by total time)\n\n" % format(len(rows), ","))
     width = min(80, max([len(r["operation"]) for r, _ in rows] + [9]))
-    w("%-*s %10s %12s\n" % (width, "operation", "calls", "avg ms"))
+    w("%-*s %10s %8s %12s\n" % (width, "operation", "calls", "fails", "avg ms"))
     for r, facts in rows:
-        w("\n%-*s %10s %12s\n" % (width, r["operation"], format(r["calls"], ","), format(round(r["avg_ms"]), ",")))
+        w("\n%-*s %10s %8s %12s\n" % (width, r["operation"], format(r["calls"], ","), format(r["fails"], ","),
+                                        format(round(r["avg_ms"]), ",")))
         for f in facts:
             if f["detail"] == olp.F_IP:                     # not shown (it still filters, like every detail)
                 continue
@@ -102,6 +103,20 @@ def export_text(exclude_db, exclude_file, interval, flt=NOFILT):
                                                 format(r["avg_s"], ",.1f"), format(r["max_s"], ",.1f"),
                                                 _iso(r["last"]).replace("T", " ") + ".%03d" % int(r["last"] % 1 * 1000)))
         w("\n%s\n\n" % TEXT_RULE)
+
+    # the server's own events (restarts, workers killed ...) of this database or none, and its workers: still part 2
+    srv = a["view"]["stats"].get("server") or {}
+    events = [e for e in (a["hist"] or {}).get("events", []) if e[3] in keep
+              and (not a["interval"] or a["interval"][0] <= _secs(e[0]) < a["interval"][1])]
+    if srv.get("busy_s") or events:
+        w("SERVER (the whole server: workers are shared by every database)\n\n")
+        w("workers: %s; most HTTP calls in flight at once: %s; HTTP workers' busy time: %s s\n" % (
+            srv.get("capacity") or "threaded or one", srv.get("peak", 0), format(round(srv.get("busy_s", 0)), ",")))
+        for e in events:
+            w("%s  %-16s worker %-8s %s\n" % (e[0].replace("T", " "), olp.EVENT_LABEL[e[1]], e[2], e[4].strip()))
+            for line in (e[5] if len(e) > 5 else ()):             # what a killed worker logged during its last request
+                w("        %s\n" % line)
+        w("\n")
 
     # every occurrence's own line, with the lines around it, oldest first
     lo, hi = interval if interval else (None, None)

@@ -16,18 +16,20 @@ from collections import deque
 from .classify import classify
 from .domain_eval import dom_compile
 from .facts import (
-    CLIENT_FACTS, FACT_OTHER, F_DUR, F_IP, F_LOGGED_REC, F_LOGGED_USER, F_SESSION, ISSUE_MORE_LINES, LOGGED_OF,
-    _client_want, _detail_facts, _facts_ok, _op_filter_ok, issue_fields, issue_occurrence_facts, job_fields,
+    CLIENT_FACTS, FACT_OTHER, FAIL_ERROR, F_DUR, F_IP, F_LOGGED_REC, F_LOGGED_USER, F_SESSION, ISSUE_MORE_LINES,
+    LOGGED_OF, _client_want, _detail_facts, _facts_ok, _op_filter_ok, issue_fields, issue_occurrence_facts, job_fields,
     request_facts, request_fields,
 )
 from .jobs import AUTO_END, AUTO_START, JOB_LOGGERS, classify_job, cron_killed_job, cron_killed_pid, cron_start
 from .lines import (
-    ACCESS, ACCESS_LOGGERS, ANSI, ISSUE_LEVELS, TRACE_LEVELS, TRACE_PREFIX, _DIGITS, _db_of, _parse_header_g, _tsec,
+    ACCESS, ACCESS_LOGGERS, ANSI, ISSUE_LEVELS, access_start, TRACE_LEVELS, TRACE_PREFIX, _DIGITS, _db_of, _parse_header_g, _tsec,
     normalize, stamp_minute,
 )
 from .logio import _numbered_lines, _only_db_lines
+from .workers import DUMP_LOGGER, EVENT_LOGGERS, event_level, server_event
 
 
+PID_SCAN = 200000          # lines read past an occurrence for its process's next lines (read_context)
 _CLASS_CACHE = {}       # (method, path) -> (family, detail); paths repeat a lot in real logs
 
 
@@ -39,6 +41,25 @@ def _wants_logged(ff):
         return True
     return any(F_LOGGED_USER in want or F_LOGGED_REC in want
                for by in ("operation", "app", "family") for want in ff.get(by, {}).values())
+
+
+def _inherit(lst, start, op):
+    """What a request or cron run (`op`, see _line_operation) ending now inherits from its worker's lines since
+    the last one ended (`lst`, [(seconds, facts, level or None)]), as the parser decides it: the users and
+    records they name (Profile._logged_facts) and, when an ERROR / CRITICAL is among them, its failure
+    (Profile._request: facts.failure). Empties `lst`."""
+    logged, err = {}, False
+    for ts, facts, lvl in lst:
+        if ts >= start:
+            if lvl is not None and lvl != "WARNING":
+                err = True
+            for mine, nm in LOGGED_OF:
+                if facts.get(mine):
+                    logged.setdefault(nm, set()).update(v for v in facts[mine] if v != FACT_OTHER)
+    lst.clear()
+    if err:
+        logged["failed"], logged["failure"] = True, op[5]["failure"] | {FAIL_ERROR}
+    return logged
 
 
 def scan_issue_occurrences(path, level, logger, template, exclude_db, lo, hi, limit, ff=None, piece=None, only_db=None):
@@ -64,7 +85,7 @@ def scan_issue_occurrences(path, level, logger, template, exclude_db, lo, hi, li
     out = []
     held = None                                  # (occurrence, message, continuation lines, worker, seconds)
     waiting = {}                                 # worker -> [(seconds, occurrence)]: waiting for the run they were logged in
-    kids, cur, cur_left = {}, None, 0            # worker -> [(seconds, facts)] for what runs inherit (Profile._logged_facts)
+    kids, cur, cur_left = {}, None, 0            # worker -> [(seconds, facts, level)] for what runs inherit (Profile._logged_facts)
 
     def settle(lst, during=False):              # nobody claims these (any more): parentless, unless a client was asked for
         if not client and not during:
@@ -97,6 +118,7 @@ def scan_issue_occurrences(path, level, logger, template, exclude_db, lo, hi, li
                             out.append(held[0])
                     held = None
                 date, tm, lvl, db, lg, msg = g["date"], g["time"], g["level"], _db_of(g), g["logger"], g["msg"]
+                lvl = event_level(lvl, lg, msg)
                 if exclude_db and db in exclude_db:        # the parser leaves these out before any claim, so does this
                     continue
                 pid = g.get("proc") or "?"
@@ -110,24 +132,18 @@ def scan_issue_occurrences(path, level, logger, template, exclude_db, lo, hi, li
                     if lvl in ISSUE_LEVELS:
                         cur, cur_left = {}, ISSUE_MORE_LINES
                         _detail_facts(cur, msg[:2000])
-                        lst.append((t, cur))
+                        lst.append((t, cur, lvl))
                     elif lvl in TRACE_LEVELS and (lg == "odoo.api" or lg.startswith(TRACE_PREFIX)):
                         d = {}
                         _detail_facts(d, msg)
                         if d:
-                            lst.append((t, d))
+                            lst.append((t, d, None))
                     if len(lst) > 200:
-                        del lst[:100]
+                        del lst[1:101]                  # the first stays, as in the parser
                     op = _line_operation(lg, msg)
                     if op is not None and (op[0] == "cron" or lg in ACCESS_LOGGERS or lg.endswith(".werkzeug")):
                         start = t - (op[3] or 0.0) - 1.0
-                        logged = {}
-                        for ts, facts in lst:
-                            if ts >= start:
-                                for mine, nm in LOGGED_OF:
-                                    if facts.get(mine):
-                                        logged.setdefault(nm, set()).update(v for v in facts[mine] if v != FACT_OTHER)
-                        lst.clear()
+                        logged = _inherit(lst, start, op)
                         passes = _op_filter_ok(ff, op[0], op[1], op[2], dict(op[4], **logged)) and \
                             (not xp or xp(dict(op[5], **logged)))
                         mine_waiting = waiting.pop(pid, [])
@@ -206,6 +222,17 @@ def _line_operation(logger, msg):
     return None
 
 
+def last_key(text):
+    """What a killed worker's last line ("logger: message", see Load.event) is grouped by (the domain's kill_last):
+    the operation of an access line or a job's own line, else "logger: message template" (numbers replaced by #, as
+    the warnings and errors group); "" for none."""
+    logger, _, msg = (text or "").partition(": ")
+    if not msg:
+        return text or ""
+    op = _line_operation(logger, msg)
+    return op[2] if op else "%s: %s" % (logger, normalize(msg[:140]))
+
+
 def _job_operation(job):
     """_line_operation()'s answer for a classify_job() answer."""
     have = {F_DUR: job[3]}
@@ -231,10 +258,11 @@ def scan_op_occurrences(path, by, name, exclude_db, lo, hi, limit, slowest=False
     xp = dom_compile(ff["extra"]) if ff and ff.get("extra") else None
     track = _wants_logged(ff)        # replay what the parser does: each request inherits what its worker logged meanwhile
     quick = min_seconds if slowest and min_seconds and not track else None
-    kids, cur, cur_left = {}, None, 0          # worker -> [(seconds, facts)]; the open warning's facts
+    kids, cur, cur_left = {}, None, 0          # worker -> [(seconds, facts, level)]; the open warning's facts
     auto = {}                                    # (worker, rule) -> when its time-based run started
     crons = {}                                   # worker -> (cron name, cron id, start, database): its unfinished run
     out, heap, n = [], [], 0
+    manual, drop = {}, set()                    # each worker's cron runs waiting for its next request; manual runs
     try:
         with _numbered_lines(path, piece) as numbered:
             if only_db:
@@ -255,7 +283,8 @@ def scan_op_occurrences(path, by, name, exclude_db, lo, hi, limit, slowest=False
                     continue
                 cur = None
                 date, tm, lvl, db, lg, msg = g["date"], g["time"], g["level"], _db_of(g), g["logger"], g["msg"]
-                killed = cron_killed_pid(lg, msg) if lvl == "ERROR" else None
+                killed = cron_killed_pid(lg, msg) if lvl == "ERROR" else None   # its own level, as Profile.feed reads it
+                lvl = event_level(lvl, lg, msg)
                 run = crons.pop(killed, None) if killed else None
                 if run is None and killed and carried:
                     try:
@@ -273,7 +302,9 @@ def scan_op_occurrences(path, by, name, exclude_db, lo, hi, limit, slowest=False
                         continue
                     if run is not None:                           # the kill line stands for the run, in its database
                         pid, db = killed, run[3]
-                        op = _job_operation(cron_killed_job(run[0], run[1], max(0.0, t - run[2])))
+                        if exclude_db and db in exclude_db:       # a run carried from another piece: any database
+                            continue
+                        op = _job_operation(cron_killed_job(run[0], run[1], max(0.0, t - run[2]), msg))
                     elif op is not None:
                         crons.pop(pid, None)
                     else:
@@ -303,22 +334,31 @@ def scan_op_occurrences(path, by, name, exclude_db, lo, hi, limit, slowest=False
                     if lvl in ISSUE_LEVELS:
                         cur, cur_left = {}, ISSUE_MORE_LINES
                         _detail_facts(cur, msg[:2000])
-                        lst.append((t, cur))
+                        lst.append((t, cur, lvl))
                     elif lvl in TRACE_LEVELS and (lg == "odoo.api" or lg.startswith(TRACE_PREFIX)):
                         d = {}
                         _detail_facts(d, msg)
                         if d:
-                            lst.append((t, d))
+                            lst.append((t, d, None))
                     if len(lst) > 200:
-                        del lst[:100]
+                        del lst[1:101]                  # the first stays, as in the parser
                     if op is not None and (op[0] == "cron" or lg in ACCESS_LOGGERS or lg.endswith(".werkzeug")):
                         start = t - (op[3] or 0.0) - 1.0         # what a request / cron run claims, as _claim does
-                        for ts, facts in lst:
-                            if ts >= start:
-                                for mine, nm in LOGGED_OF:
-                                    if facts.get(mine):
-                                        logged.setdefault(nm, set()).update(v for v in facts[mine] if v != FACT_OTHER)
-                        lst.clear()
+                        logged = _inherit(lst, start, op)
+                if op is not None and (lg in ACCESS_LOGGERS or lg.endswith(".werkzeug")):
+                    if "ir.cron/method_direct_trigger" in msg:    # its cron runs ran inside this request    # ("Run manually"): not a run of its own, as the parser
+                        try:                                      # the runs that began since the request did
+                            began = access_start(msg, _tsec(stamp_minute(date, tm), tm, g.get("ms")))
+                        except ValueError:
+                            began = None
+                        began = float("-inf") if began is None else began
+                        drop.update(j for j, t0 in manual.pop(pid, ()) if t0 >= began - 1.0)   # decides it (Profile._release_crons)
+                    else:
+                        manual.pop(pid, None)
+                elif op is not None and op[0] == "cron" and run is None:
+                    manual.setdefault(pid, []).append((i, t - (op[3] or 0.0)))
+                elif op is None and lg.endswith("ir_cron") and cron_start(msg):
+                    manual.pop(pid, None)                         # another run starts: the ones before ran on their own
                 if op is None or (name is not None and op[col] != name):
                     continue
                 if ff and (not _op_filter_ok(ff, op[0], op[1], op[2], dict(op[4], **logged)) or
@@ -332,7 +372,7 @@ def scan_op_occurrences(path, by, name, exclude_db, lo, hi, limit, slowest=False
                     if secs < lo or secs >= hi:
                         continue
                 occ = {"line": i, "stamp": "%sT%s" % (date, tm), "seconds": op[3], "family": op[0],
-                       "operation": op[2] if by != "operation" or name is None else None, "db": db}
+                       "operation": op[2] if by != "operation" or name is None else None, "db": db, "pid": pid}
                 if not slowest:
                     out.append(occ)
                     continue
@@ -344,6 +384,9 @@ def scan_op_occurrences(path, by, name, exclude_db, lo, hi, limit, slowest=False
                     heapq.heapreplace(heap, item)
     except OSError:
         pass
+    if drop:
+        out = [o for o in out if o["line"] not in drop]
+        heap = [e for e in heap if e[3]["line"] not in drop]
     return out if not slowest else [e[3] for e in sorted(heap, reverse=True)]
 
 
@@ -392,7 +435,8 @@ def mark_context(lines, match_at, by=None, name=None, issue=None):
             t = _tsec(stamp_minute(g["date"], g["time"]), g["time"], g.get("ms"))
         except ValueError:
             continue
-        hdrs.append((i, g.get("proc") or "?", t, g["level"], g["logger"], g["msg"], _line_operation(g["logger"], g["msg"])))
+        hdrs.append((i, g.get("proc") or "?", t, event_level(g["level"], g["logger"], g["msg"]), g["logger"], g["msg"],
+                     _line_operation(g["logger"], g["msg"])))
     main = next((h for h in hdrs if h[0] == match_at), None)
     marks = [None] * len(lines)
     if main is None:
@@ -428,26 +472,64 @@ def mark_context(lines, match_at, by=None, name=None, issue=None):
     return marks
 
 
-def read_context(path, line_no, before, after, piece=None):
+def read_context(path, line_no, before, after, piece=None, pid=None, exclude_db=None):
     """The raw lines around line number `line_no` (1-based) in `path`: up to `before` lines before it,
     the line itself, and up to `after` lines after. {"lines": [...], "match_at": <index of line_no in
-    lines>}. A single early-exiting pass -- the file is never read past what was asked for. `piece`
-    (start byte, None, its first line number) starts reading there instead of at the top of the file."""
+    lines>, "nums": [their line numbers]}. A single early-exiting pass -- the file is never read past what was
+    asked for. `piece` (start byte, None, its first line number) starts reading there instead of at the top of
+    the file. `pid`: only the lines of that process (headers and their continuation lines) count and show,
+    and the line itself with its own continuation lines. `exclude_db`: the lines (headers and their continuation
+    lines) of these databases ("-": no database) are skipped, never shown, the line itself always kept."""
     buf = deque(maxlen=before)
-    out, match_at = [], 0
+    out, nums, match_at, n_after = [], [], 0, 0
+    excl = frozenset(exclude_db or ())
+    mine = pid is None and not excl
     try:
         with _numbered_lines(path, piece) as numbered:
             for i, raw in numbered:
                 raw = raw.rstrip("\n")
+                if pid is not None or excl:
+                    if i - line_no > PID_SCAN:
+                        break                           # nothing of that process / those databases for a long while
+                    g = _parse_header_g(raw)
+                    if g is not None:
+                        mine = i == line_no or ((pid is None or (g.get("proc") or "?") == pid) and _db_of(g) not in excl)
+                    if not mine:
+                        continue
                 if i < line_no:
-                    buf.append(raw)
+                    buf.append((i, raw))
                 elif i == line_no:
                     match_at = len(buf)
-                    out = list(buf) + [raw]
+                    out, nums = [r for _, r in buf] + [raw], [n for n, _ in buf] + [i]
                 else:
                     out.append(raw)
-                    if i >= line_no + after:
+                    nums.append(i)
+                    n_after += 1
+                    if n_after >= after:
                         break
     except OSError:
         pass
-    return {"lines": out, "match_at": match_at}
+    return {"lines": out, "match_at": match_at, "nums": nums}
+
+
+def scan_event_lines(path, stamp, kind, pid, piece=None):
+    """The line numbers in `path` of one server event, as Profile.feed finds them (see workers.server_event):
+    logged in the second `stamp` ("YYYY-MM-DD HH:MM:SS"), of `kind`, about worker `pid` (a stack dump: the
+    dump's own header line, whatever thread, `pid` the process that logged it)."""
+    out, day = [], stamp[:10]
+    with _numbered_lines(path, piece) as numbered:
+        for i, raw in numbered:
+            if day not in raw[:60]:
+                continue
+            g = _parse_header_g(raw)
+            if g is None or g["date"] + " " + g["time"][:8] != stamp:
+                continue
+            lg, msg = g["logger"], g["msg"]
+            if kind == "dump":
+                if lg == DUMP_LOGGER and not msg.strip() and (g.get("proc") or "?") == pid:
+                    out.append(i)
+            elif lg in EVENT_LOGGERS:
+                ev = server_event(lg, msg)
+                if ev and ev[0] == kind and (ev[1] or g.get("proc") or "?") == pid:
+                    out.append(i)
+    return out

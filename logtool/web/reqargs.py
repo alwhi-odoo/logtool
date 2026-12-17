@@ -23,12 +23,13 @@ def _prepare_filter(flt):
         _filter_parse(files, flt)
 
 
-def _interval_arg():
-    """The requested time interval (from, to in seconds) or None. Raises NoData with a message for the user."""
-    if request.args.get("from") is None or request.args.get("to") is None:
+def _interval_arg(a="from", b="to"):
+    """The requested time interval (from, to in seconds) or None; ("from2", "to2"): the interval compared with it.
+    Raises NoData with a message for the user."""
+    if request.args.get(a) is None or request.args.get(b) is None:
         return None
     try:
-        interval = (int(request.args["from"]), int(request.args["to"]))
+        interval = (int(request.args[a]), int(request.args[b]))
     except ValueError:
         raise NoData("the interval must be two whole numbers of seconds")
     interval = tuple(max(0, min(x, 10 ** 11)) for x in interval)    # far outside any log: clamped (dates overflow past that)

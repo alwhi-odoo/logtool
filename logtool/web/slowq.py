@@ -53,6 +53,51 @@ def _sq_shape_text(sid):
     return ""
 
 
+_SQ_TABLES = {}          # shape id -> olp.sq_tables() of its SQL (shapes are few, their text never changes)
+
+
+def _sq_tables(shape):
+    """The tables one shape of query reads and writes: ((table, "read" | "write"), ...). Read from the SQL of one of
+    its runs: the shape's own text is cut at 2,000 characters, often before a wide SELECT's FROM."""
+    got = _SQ_TABLES.get(shape)
+    if got is None:
+        sqls = {}
+        for sq in SLOWQ.values():
+            for q in sq["entries"]:
+                sqls.setdefault(q.shape, q.sql)
+        for sid, sql in sqls.items():                    # every shape at once: one pass over the runs
+            if sid not in _SQ_TABLES:
+                _SQ_TABLES[sid] = olp.sq_tables(sql)
+        got = _SQ_TABLES.get(shape)
+        if got is None:
+            got = _SQ_TABLES[shape] = olp.sq_tables(_sq_shape_text(shape))
+    return got
+
+
+def _sq_by_table(qs):
+    """The slow queries grouped by the tables they read or write, the most time first: a query is in the group of
+    every table it names, so the groups add up to more than all of them. Each {"table", "access" ("read", "write" or
+    "read, write"), "shapes" (distinct queries), "n" (runs), "total_s", "avg_s", "max_s", "pct" (of the slow
+    queries' time)}. A query naming no table is in the group "" (none found)."""
+    per, total = {}, sum(q.seconds for _, q in qs) or 1.0
+    for _, q in qs:
+        modes = {}
+        for t, mode in _sq_tables(q.shape) or (("", "read"),):
+            modes.setdefault(t, set()).add(mode)
+        for t, ms in modes.items():
+            e = per.get(t)
+            if e is None:
+                e = per[t] = {"table": t, "modes": set(), "shapes": set(), "n": 0, "total_s": 0.0, "max_s": 0.0}
+            e["modes"] |= ms
+            e["shapes"].add(q.shape)
+            e["n"] += 1
+            e["total_s"] += q.seconds
+            e["max_s"] = max(e["max_s"], q.seconds)
+    return [{"table": e["table"], "access": ", ".join(sorted(e["modes"])), "shapes": len(e["shapes"]), "n": e["n"],
+             "total_s": e["total_s"], "avg_s": e["total_s"] / e["n"], "max_s": e["max_s"], "pct": 100 * e["total_s"] / total}
+            for e in sorted(per.values(), key=lambda e: (-e["total_s"], e["table"]))]
+
+
 def _sq_head(sql):
     """The first characters of a query, on one line (the table shows them)."""
     return " ".join(sql[:400].split())[:200]
@@ -62,8 +107,8 @@ def _sq_view(qs):
     """The slow queries of the selection, as the table and the statistic show them: {"rows": one per shape (the
     MAX_SQ_ROWS with the most time), each {"shape", "id" (its longest run), "n" (runs), "total_s", "avg_s", "max_s",
     "last" (when the last one was logged, seconds), "dbs" (their databases), "head" (its shape's text, on one line),
-    "runs": [[logged at, seconds], ...] in time order}, "n" (runs), "total_s", "max_s", "shapes", "labels": {shape:
-    text} of the rows}."""
+    "runs": [[logged at, seconds], ...] in time order, "tables": what it reads and writes}, "n" (runs), "total_s",
+    "max_s", "shapes", "labels": {shape: text} of the rows, "by_table": every run grouped by table (_sq_by_table)}."""
     per = {}
     for k, q in qs:
         e = per.get(q.shape)
@@ -78,10 +123,10 @@ def _sq_view(qs):
         total = sum(s for _, s in e["runs"])
         rows.append({"shape": e["shape"], "id": e["id"], "n": len(e["runs"]), "total_s": total, "avg_s": total / len(e["runs"]),
                      "max_s": e.pop("s"), "last": e["runs"][-1][0], "dbs": sorted(e["dbs"], key=lambda d: d or ""),
-                     "head": _sq_head(_sq_shape_text(e["shape"])), "runs": e["runs"]})
+                     "head": _sq_head(_sq_shape_text(e["shape"])), "runs": e["runs"], "tables": _sq_tables(e["shape"])})
     return {"rows": rows, "n": len(qs), "total_s": sum(q.seconds for _, q in qs),
             "max_s": max((q.seconds for _, q in qs), default=0), "shapes": len(per),
-            "labels": {r["shape"]: _sq_shape_text(r["shape"])[:300] for r in rows}}
+            "labels": {r["shape"]: _sq_shape_text(r["shape"])[:300] for r in rows}, "by_table": _sq_by_table(qs)}
 
 
 SQ_EXPORT_TOP = 100     # shapes and runs of the slow queries an export lists

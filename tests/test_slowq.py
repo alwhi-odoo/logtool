@@ -103,15 +103,57 @@ def test_slow_queries_in_the_domain_and_the_exports(c):
     assert n('[["kind", "=", "slow_query"], ["duration", ">", 20]]') == 1
     assert n('[["sql", "ilike", "%brien%"]]') == 1 and n('[["kind", "=", "request"]]') == 0 and n('[["http_status", ">=", 500]]') == 2
     assert n('[["ip", "=", "10.0.0.1"]]') == 0                                  # a slow query has no client
-    st = _post_domain(c, '[["chart.item", "=", {"slow_query": "abc", "lines": ["total_ms"]}], ["table.group", "=", "slow_query"]]')[1]
+    st = _post_domain(c, '[["chart.item", "=", {"slow_query": "abc", "lines": ["total_ms"]}], ["panels.hidden", "=", ["slow_queries"]]]')[1]
     assert st["state"]["view"]["items"] == [{"slow_query": "abc", "bars": ["requests"], "lines": ["total_ms"]}], st
-    assert st["state"]["view"]["table"]["group"] == "slow_query"
+    assert st["state"]["view"]["panels_hidden"] == [], st         # an older domain: the slow queries are in a form now
+    assert _post_domain(c, '[["table.group", "=", "slow_query"]]')[0] == 400    # ... not a grouping of the table any more
     assert "a slow query only has" in _post_domain(c, '[["chart.item", "=", {"slow_query": "abc", "bars": ["avg_ms.py"]}]]')[1]["error"]
     ex = c.get("/api/export?exclude_db=other_db").get_data(as_text=True)
     sq = json.loads(ex)["slow_queries"]
     assert sq["n"] == 2 and sq["by_shape"][0]["n"] == 2 and "res_partner" not in ex and "mydb" not in ex, sq
     txt = c.get("/api/export_text?exclude_db=other_db").get_data(as_text=True)
     assert "SLOW QUERIES (2 runs of 1 shapes," in txt and "res_partner" not in txt.split("SLOW QUERIES")[1].split("RAW LOG LINES")[0]
-    view = {"items": [], "total": {"bars": [], "lines": []}, "table": {"group": "slow_query"}, "errors": {}}
+    view = {"items": [], "total": {"bars": [], "lines": []}, "table": {"group": "operation"}, "errors": {}}
     html = c.get("/api/export_html?exclude_db=other_db&view=" + quote(json.dumps(view))).get_data(as_text=True)
     assert "brien" not in html and "acme" not in html and "ilike ?" in html, html[:300]
+
+
+@case
+def test_slow_queries_by_the_tables_they_read_or_write(c):
+    t = olp.sq_tables
+    assert t('SELECT a.id FROM "sale_order" a LEFT JOIN res_partner AS p ON TRUE, public.stock_move m '
+             'WHERE extract(epoch FROM now()) > 1 AND x IS DISTINCT FROM y') == \
+        (("res_partner", "read"), ("sale_order", "read"), ("stock_move", "read"))         # no function / FROM inside one
+    assert t("WITH period_table(a, b) AS ((VALUES (1, 2))), rate AS MATERIALIZED (SELECT 1 FROM res_currency_rate) "
+             "UPDATE stock_quant SET q = 1 FROM period_table, rate WHERE TRUE") == \
+        (("res_currency_rate", "read"), ("stock_quant", "write"))                         # WITH queries are no tables
+    assert t("INSERT INTO mail_message (a) VALUES (1) ON CONFLICT DO UPDATE SET a = 1") == (("mail_message", "write"),)
+    assert t("DELETE FROM bus_bus WHERE id IN (SELECT id FROM bus_bus)") == (("bus_bus", "read"), ("bus_bus", "write"))
+    assert t("SELECT * FROM unnest(ARRAY[1]) AS x") == ()
+    upload(c, "pg_slow_queries.log", SQ)
+    j = c.get("/api/analyze?exclude_db=-").get_json()["slowq"]                         # both databases
+    assert {r["n"]: r["tables"] for r in j["rows"]} == {2: [["res_partner", "read"]], 1: [["stock_quant", "write"]]}, j["rows"]
+    by = {r["table"]: r for r in j["by_table"]}
+    assert [r["table"] for r in j["by_table"]] == ["res_partner", "stock_quant"], j["by_table"]   # the most time first
+    assert (by["res_partner"]["n"], by["res_partner"]["total_s"], by["res_partner"]["shapes"], by["res_partner"]["access"]) == \
+        (2, 56.0, 1, "read") and abs(by["stock_quant"]["pct"] - 100 * 3 / 59) < 1e-9, by
+    d = c.get("/api/slowq?exclude_db=-&id=" + j["rows"][0]["id"]).get_json()
+    assert d["tables"] == [["res_partner", "read"]], d
+    text = c.get("/api/domain?sq_table=res_partner&sq_table=").get_json()["domain"]
+    assert '["sq_table", "in", ["res_partner", ""]]' in text, text                      # "": the queries naming none
+    assert _post_domain(c, text)[1]["state"]["sq_table"] == ["res_partner", ""]
+    assert _post_domain(c, '[["sq_table", "=", "stock_quant"]]')[1]["state"]["sq_table"] == ["stock_quant"]
+    assert _post_domain(c, '[["sq_table", "like", "stock"]]')[0] == 400
+    st = _post_domain(c, '[["chart.item", "=", {"slow_query": "*"}]]')[1]["state"]       # the total row: every slow query
+    assert st["view"]["items"] == [{"slow_query": "*", "bars": ["requests"], "lines": []}], st["view"]["items"]
+
+
+@case
+def test_a_wide_select_names_its_tables(c):
+    # the tables were read from the shape's text, cut at 2,000 characters: a wide SELECT's FROM was past it
+    cols = ", ".join('"sale_order"."column_number_%d"' % i for i in range(80)).encode()
+    upload(c, "pg_slow_queries.log", SQ_RULE + b"2026-09-14 13:05:20.500 UTC mydb: approximate duration: 15 seconds\n\nSELECT " +
+           cols + b' FROM "sale_order" LEFT JOIN "res_partner" ON TRUE WHERE "sale_order".id = 5\n')
+    j = c.get("/api/analyze").get_json()["slowq"]
+    assert j["rows"][0]["tables"] == [["res_partner", "read"], ["sale_order", "read"]], j["rows"][0]["tables"]
+    assert [r["table"] for r in j["by_table"]] == ["res_partner", "sale_order"], j["by_table"]

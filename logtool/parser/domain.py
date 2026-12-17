@@ -36,7 +36,14 @@ DOM_SELECTION = {
     "file": "name of a loaded log file",
     "database": "database name of the log line (false: lines with no database)",
     "time": "timestamp of the log line, 'YYYY-MM-DD HH:MM:SS' in the log's own clock (UTC)",
+    "compare": "a second time interval (B) to compare with the time interval (A): two bounds like time (>= and <)",
     "ip": "the whole report narrowed to these client addresses: their requests and the warnings logged during them",
+    "event": "server events selected (marked on the charts, listed in the Workers panel): [\"YYYY-MM-DD HH:MM:SS\", kind, worker], "
+             "or a list of them with in",
+    "sq_table": "the slow queries narrowed to those that read or write this table (\"\" for those naming none), or any of "
+                "a list of them with in",
+    "kill_last": "the workers killed narrowed to those whose last logged line is this: its operation (an access or job line), "
+                 "else \"logger: message template\"; or a list of them with in",
 }
 # what each kind of occurrence carries: field -> (kinds, meaning)
 DOM_FIELDS = {
@@ -59,6 +66,9 @@ DOM_FIELDS = {
     "rule id": ("job", "id of the automation rule"),
     "records processed": ("job", "records an automation rule run processed, written done/total (\"3/3\")"),
     "modules": ("job", "number of modules a module loading loaded"),
+    "failed": ("request, job", "true when it failed: an HTTP 5xx, a 4xx other than 404, an ERROR logged while it ran, "
+                               "or a cron / automation run that ended failed or was killed"),
+    "failure": ("request, job", "why it failed (several possible): HTTP 5xx, HTTP 4xx, ERROR logged, failed, killed (timeout)"),
     "level": ("issue", "WARNING, ERROR or CRITICAL"),
     "logger": ("issue", "logger name (odoo.models, odoo.http, ...)"),
     "message": ("issue", "the message template, numbers replaced by # (as in the errors table)"),
@@ -120,13 +130,14 @@ def dom_is_field(name):
 # filter editor always writes all of them; a domain that leaves one out gets its default.
 DOM_VIEW = {
     "chart.item": "one histogram item: {kind: name, \"bars\": [series], \"lines\": [series]}, kind being operation, "
-                  "app, type, search (free text), issue ([level, logger, message template]) or slow_query (a shape id)",
+                  "app, type, search (free text), issue ([level, logger, message template]) or slow_query (a shape id; \"*\": every slow query)",
     "chart.total": "the series of the \"total\" item: {\"bars\": [series], \"lines\": [series]}",
     "chart.bucket": "bucket size in minutes (1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440, 10080) or \"auto\"",
     "chart.fit": "true: squeeze every bucket into the panel width; false: keep bars readable and scroll",
     "chart.focus": "the span the chart is focused on, two bounds like time (>= and <)",
     "chart.timezone": "timezone of the histogram's labels, like \"UTC\" or \"Europe/Brussels\"",
-    "table.group": "rows of the table: operation, app, type or slow_query",
+    "chart.markers": "what the histogram marks: a list of restart, modules, kill, recycle, dump (server events) and down (when the server or its database was down)",
+    "table.group": "rows of the table: operation, app or type",
     "table.search": "text typed in the table's search box",
     "table.sort": "[column, \"asc\" | \"desc\"]",
     "table.hidden_columns": "list of the table columns that are hidden",
@@ -134,18 +145,21 @@ DOM_VIEW = {
     "errors.search": "text typed in the errors table's search box",
     "panels.hidden": "list of the panels that are collapsed: chart, table, selected, errors",
 }
-DOM_SERIES = ("requests", "avg_ms", "avg_ms.py", "avg_ms.sql", "total_ms", "total_ms.py", "total_ms.sql")
+DOM_SERIES = ("requests", "avg_ms", "avg_ms.py", "avg_ms.sql", "total_ms", "total_ms.py", "total_ms.sql", "fails")
 DOM_ITEM_KINDS = ("operation", "app", "type", "search", "issue", "slow_query")
 DOM_ITEM_SERIES = {"issue": ("requests",), "slow_query": ("requests", "avg_ms", "total_ms")}   # what those kinds can plot
 DOM_BUCKETS = (1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440, 10080)
 DOM_COLUMNS = ("type", "app", "total_s", "pct_of_total_time", "sql_s", "pct_sql_within_op", "python_s",
-               "pct_python_within_op", "calls", "avg_ms", "p95_s", "max_s", "queries_per_call", "ms_sql_per_query",
-               "http_5xx", "bottleneck")
+               "pct_python_within_op", "calls", "fails", "fail_pct", "avg_ms", "p95_s", "max_s", "queries_per_call",
+               "ms_sql_per_query", "http_5xx", "bottleneck")
 DOM_PANELS = ("chart", "table", "selected", "errors")
+DOM_PANELS_GONE = ("workers", "slow_queries", "events")   # now in General Info's forms: still read (older domains), dropped
+DOM_MARKERS = ("restart", "modules", "kill", "recycle", "dump", "down")
 DOM_VIEW_DEFAULT = {
     "items": [], "total": None, "bucket": "auto", "fit": True, "focus": None, "timezone": "UTC",
+    "markers": [],
     "table": {"group": "operation", "search": "", "sort": ["total_s", "desc"],
-              "hidden_columns": ["pct_sql_within_op", "pct_python_within_op", "http_5xx", "bottleneck"]},
+              "hidden_columns": ["http_5xx", "bottleneck", "type", "sql_s", "python_s", "fails", "ms_sql_per_query"]},
     "errors": {"level": "all", "search": ""}, "panels_hidden": [],
 }
 
@@ -206,8 +220,8 @@ def _dom_view_term(field, op, value, where):
             raise DomainError("%s takes a text value, in %s" % (field, where))
         return value
     if field == "table.group":
-        if value not in ("operation", "app", "type", "slow_query"):
-            raise DomainError("table.group is operation, app, type or slow_query, in %s" % where)
+        if value not in ("operation", "app", "type"):
+            raise DomainError("table.group is operation, app or type, in %s" % where)
         return value
     if field == "table.sort":
         if not (isinstance(value, list) and len(value) == 2 and value[0] in ("operation",) + DOM_COLUMNS and value[1] in ("asc", "desc")):
@@ -221,10 +235,14 @@ def _dom_view_term(field, op, value, where):
         if value not in ("all", "errors", "warnings"):
             raise DomainError("errors.level is all, errors or warnings, in %s" % where)
         return value
-    if field == "panels.hidden":
-        if not isinstance(value, list) or any(c not in DOM_PANELS for c in value):
-            raise DomainError("panels.hidden is a list of %s, in %s" % (", ".join(DOM_PANELS), where))
+    if field == "chart.markers":
+        if not isinstance(value, list) or any(c not in DOM_MARKERS for c in value):
+            raise DomainError("chart.markers is a list of %s, in %s" % (", ".join(DOM_MARKERS), where))
         return list(dict.fromkeys(value))
+    if field == "panels.hidden":
+        if not isinstance(value, list) or any(c not in DOM_PANELS + DOM_PANELS_GONE for c in value):
+            raise DomainError("panels.hidden is a list of %s, in %s" % (", ".join(DOM_PANELS), where))
+        return list(dict.fromkeys(c for c in value if c in DOM_PANELS))
     raise DomainError("unknown setting %s" % json.dumps(field))
 
 
@@ -256,7 +274,7 @@ def _dom_term(t):
     if op in ("in", "not in"):
         if not isinstance(value, list):
             value = [value]
-        if not all(isinstance(v, scalar) or (field == "issue" and isinstance(v, list)) for v in value):
+        if not all(isinstance(v, scalar) or (field in ("issue", "event") and isinstance(v, list)) for v in value):
             raise DomainError("%s takes a list of values, in %s" % (op, where))
     elif op in ("like", "not like", "ilike", "not ilike", "=like", "=ilike"):
         if not isinstance(value, str):
@@ -269,7 +287,7 @@ def _dom_term(t):
                 _dom_num(value)
             except ValueError:
                 raise DomainError("%s is a number: %s needs a number, in %s" % (field, op, where)) from None
-    elif not (isinstance(value, scalar) or (field == "issue" and isinstance(value, list))):
+    elif not (isinstance(value, scalar) or (field in ("issue", "event") and isinstance(value, list))):
         raise DomainError("%s takes a single value, in %s" % (op, where))
     if field == "issue":
         if op not in ("=", "!=", "in", "not in"):
@@ -277,9 +295,9 @@ def _dom_term(t):
         for v in (value if op in ("in", "not in") else [value]):
             if not (isinstance(v, list) and len(v) == 3 and all(isinstance(x, str) for x in v)):
                 raise DomainError("issue values are [level, logger, message template], in %s" % where)
-    if field == "time":
+    if field in ("time", "compare"):
         if op not in ("<", "<=", ">", ">="):
-            raise DomainError("time only takes <, <=, >, >=, in %s" % where)
+            raise DomainError("%s only takes <, <=, >, >=, in %s" % (field, where))
         dom_parse_ts(value)
     if field == F_DUR:
         vals = value if op in ("in", "not in") else [value]
@@ -288,6 +306,16 @@ def _dom_term(t):
                               % (F_DUR, where))
     if field in ("file", "database") and op not in ("=", "!=", "in", "not in"):
         raise DomainError("%s only takes =, !=, in, not in, in %s" % (field, where))
+    if field == "event":
+        evs = value if op == "in" and isinstance(value, list) and all(isinstance(v, list) for v in value) else [value]
+        if op not in ("=", "in") or not evs or not all(isinstance(v, list) and len(v) == 3 and all(isinstance(x, str) for x in v)
+                                                        for v in evs):
+            raise DomainError("event is [\"YYYY-MM-DD HH:MM:SS\", kind, worker] with =, or a list of them with in, in %s" % where)
+        for v in evs:
+            dom_parse_ts(v[0])
+    if field in ("kill_last", "sq_table"):
+        if op not in ("=", "in") or not all(isinstance(v, str) for v in (value if op == "in" else [value])):
+            raise DomainError("%s takes = with a text value, or in with a list of them, in %s" % (field, where))
     if field == "ip":
         if op not in ("=", "in"):
             raise DomainError("ip only takes = and in, in %s" % where)

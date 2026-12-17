@@ -36,7 +36,7 @@ logtool consists of:
 * `logtool`, a web application that runs on the user's machine and is used in a browser on that machine;
 * `logtool-report`, a command-line tool that prints the same analysis as a text report.
 
-Out of scope: collecting logs from servers, live tailing, alerting, storing analyses in a database, multi-user
+Out of scope: collecting logs from servers, alerting, storing analyses in a database, multi-user
 access, and any analysis that needs data the log does not contain (e.g. per-query SQL plans).
 
 ### 1.3 Definitions
@@ -46,10 +46,10 @@ access, and any analysis that needs data the log does not contain (e.g. per-quer
 | **log entry** | One header line (timestamp, process id, level, database, logger, message) and the continuation lines that follow it (message body, traceback). |
 | **access line** | The log entry Odoo writes when an HTTP request ends (logger `werkzeug` up to 19.0, `odoo.http.server` from 19.4). It carries the client IP, method, path, status and the **timing triplet**. |
 | **timing triplet** | `<queries> <sql seconds> <other seconds>` at the end of an access line. Total = SQL + other ("Python"). |
-| **operation** | A group of requests or job runs that do the same thing, e.g. `call_kw sale.order.web_read`, `/shop/<slug>`, `cron: Mail: Email Queue Manager`. Ids, tokens and slugs are collapsed so one page is one row. |
+| **operation** | A group of requests or job runs that do the same thing, e.g. `call_kw sale.order.web_read`, `/shop/<*>`, `cron: Mail: Email Queue Manager`. Ids, tokens and slugs are collapsed so one page is one row. |
 | **app** | The Odoo module that owns an operation (`sale`, `stock`, `website_sale`, ...). |
-| **type** (family) | The kind of work: `ui.read`, `ui.write`, `ui.action`, `api.method`, `report`, `assets`, `cron`, `automation`, `module-load`, ... |
-| **job** | A cron run, an automation-rule run or a module loading, timed from its own log messages. |
+| **type** (family) | The kind of work: `ui.read`, `ui.write`, `ui.action`, `api.method`, `report`, `assets`, `cron`, `automation`, `module-load`, `shutdown`, ... |
+| **job** | A cron run, an automation-rule run, a module loading or a server shutdown, from its own log messages. |
 | **issue** | A `WARNING`, `ERROR` or `CRITICAL` entry, grouped by level, logger and message *template* (numbers replaced by `#`). |
 | **occurrence** | One request, one job run or one issue line. |
 | **detail** (fact) | A value that grouping collapsed and that tells occurrences apart: client IP, session, raw URL, user id, record, cron id, ... |
@@ -220,6 +220,9 @@ versions. Requirements on it:
   and restore the default view.
 * **FR-LOAD-9** Unloading a file, including while it is being decompressed or parsed, shall free its caches and
   delete every temporary copy of it.
+* **FR-LOAD-10** *Live log* shall watch one log file of the machine logtool runs on (only for a browser on that
+  machine), read what is appended every few seconds and update every view as if the file had been loaded whole; a
+  file that shrinks shall be read again from its start.
 
 #### 3.2.2 Parsing and classification (FR-PARSE)
 
@@ -239,9 +242,10 @@ versions. Requirements on it:
   cron's database, with status `killed (timeout)`. This shall hold when the two lines are in different chunks or
   log files, and when the run started before a selected time interval and was killed in it; the run goes with the
   file of its kill. Pairing across pieces shall not re-read any log.
-* **FR-PARSE-5** Each operation shall keep: calls, errors (5xx), SQL / Python / unsplit seconds, queries, the
-  maximum, a percentile sample (at most 20,000 values, merged in proportion to the calls each part saw), HTTP
-  status counts, per-minute activity and example lines (first, slowest, first failing).
+* **FR-PARSE-5** Each operation shall keep: calls, errors (5xx), failed calls (FR-PARSE-11) by cause and per
+  minute, SQL / Python / unsplit seconds, queries, the maximum, a percentile sample (at most 20,000 values, merged
+  in proportion to the calls each part saw), HTTP status counts, per-minute activity and example lines (first,
+  slowest, first failing).
 * **FR-PARSE-6** Issues shall be grouped by (level, logger, message template). Each shall keep its count, first
   and last time, a sample line, the exception class of its traceback, the server action named in it, its
   per-minute counts, and its details (the numbers behind each `#`, user ids, records).
@@ -255,20 +259,29 @@ versions. Requirements on it:
   own group.
 * **FR-PARSE-10** The parser shall report which header formats and access-line variants it recognised, and the
   number of lines per log level.
+* **FR-PARSE-12** The parser shall keep the whole server's load, every database and whatever the filters keep:
+  per minute, the HTTP workers' busy seconds (a call's time spread over the minutes it ran), the most HTTP calls
+  in flight at once and the worker processes that ended a call; per worker process and minute, its busy seconds,
+  calls and the type of its longest call; and the server's own events (server start, registry loaded, worker
+  killed by a time, memory or CPU limit, worker recycled), with their time, worker, database and message; the
+  minutes with any log line, database connection errors and gateway errors per minute, and the gap before each
+  server start.
+* **FR-PARSE-11** A request shall count as failed when its status is 5xx or a 4xx other than 404, or when its
+  worker logged an ERROR / CRITICAL while it ran (matched as in FR-PARSE-7: Odoo answers a failed RPC call with
+  HTTP 200). A cron run shall count as failed when it ended `failed`, was killed, or logged an ERROR / CRITICAL; an
+  automation-rule run, when it ended `failed`. A call counts once, with every cause that applies. The raw-line
+  views shall decide failures the same way.
 
 #### 3.2.3 Only-read database (FR-DB)
 
 * **FR-DB-1** The user shall be able to set one database to read, before or after loading, in the Databases box
-  or with `logtool --db NAME`; `logtool-report --only-db NAME` shall do the same.
+  (*Filter on db*) or with `logtool --db NAME`; `logtool-report --only-db NAME` shall do the same. Once logs are
+  loaded, the same box shall search the database pills as the user types, Enter reading only the database typed.
 * **FR-DB-2** With it set, the entries of every other database (header and continuation lines) shall be skipped
   right after their header is matched, without further parsing. Entries without a database shall always be read.
 * **FR-DB-3** Changing it shall parse the loaded logs again; no result computed under the previous setting shall
   be shown or cached afterwards.
 * **FR-DB-4** The raw-line views shall skip the same entries, so their results agree with the counts.
-* **FR-DB-5** *Find databases in a log file* shall list the databases of user-chosen plain or `.gz` files with
-  their line counts, searchable, read in the browser without uploading or loading them. It shall recognise the
-  same header formats as the parser (Appendix A), including colored and prefixed lines. Choosing a database from
-  the list shall set it as the only-read database.
 
 #### 3.2.4 Selection (FR-SEL)
 
@@ -279,6 +292,9 @@ versions. Requirements on it:
   (`YYYY-MM-DD HH:MM[:SS]`, the log's clock). Impossible timestamps shall be rejected. An interval outside the
   logs shall be refused; one covering them all shall mean "whole selection".
 * **FR-SEL-3** An interval shall reuse the cached chunks that lie inside it and re-read only the chunks it cuts.
+* **FR-SEL-5** The user shall be able to select a second time interval, B, to compare with the time interval, A:
+  shift + two clicks on the histogram (or *Compare…* then two clicks), or typed timestamps. The earlier of the two
+  shall be A. Every other filter shall apply to both alike. Clearing A, or B, shall stop the comparison.
 * **FR-SEL-4** The page shall only ever show the answer to the latest selection; answers to earlier ones that
   arrive late shall be dropped.
 
@@ -299,40 +315,86 @@ versions. Requirements on it:
 #### 3.2.6 Statistics, histogram and tables (FR-VIEW)
 
 * **FR-VIEW-1** General statistics shall show the time window, log entries and lines, requests (rate, unparsable),
-  request time, background jobs, the SQL / Python split, SQL queries, errors and warnings (5xx, ERROR, WARNING),
-  operations / apps / types, HTTP statuses, and the filter editor.
+  request time, background jobs, the SQL / Python split, SQL queries, errors and warnings (failed calls with their
+  causes, 5xx, ERROR, WARNING),
+  operations / apps / types, HTTP statuses, and the filter editor, which shall say *Filter active* whenever a
+  filter is on (the files and databases picked are not a filter). A *Filter by IP* statistic shall say what the
+  average client IP did and open a list of the client IPs of the selection (whatever the IP filter) with their
+  requests, request time, average, activity span and logins; clicking one shall set the global IP filter to it
+  (again: clear it). Every table shall sort by a clicked column header, again the other way.
 * **FR-VIEW-2** The histogram shall show requests and time per bucket for the total and for each user-chosen item
   (search term, table row, issue), with bars and lines per series (requests, average ms, total ms, each split into
-  Python and SQL). Bucket sizes from 1 minute to 1 week, or automatic; fit or scroll; a display timezone that only
+  Python and SQL, failed calls and their share of the calls). Bucket sizes from 1 minute to 1 week, or automatic; fit or scroll; a display timezone that only
   relabels the chart.
 * **FR-VIEW-3** *Focus interval* shall re-bin the selected interval at a finer resolution: down to 1 minute for up
   to a day.
 * **FR-VIEW-4** The operations table shall group by operation, app or type, with columns type, app, total s,
-  % of total, SQL s, % SQL, Python s, % Python, calls, average ms, p95 s, max s, queries per call, ms per query,
-  5xx and bottleneck; sortable, searchable, columns can be hidden. It shall show the long tail (up to 5,000 rows).
+  % of total, SQL s, % SQL, Python s, % Python, calls, fails, fail %, average ms, p95 s, max s, queries per call,
+  ms per query, 5xx and bottleneck; sortable, searchable, columns can be hidden. It shall show the long tail (up to 5,000 rows).
 * **FR-VIEW-5** The warnings-and-errors table shall list the most frequent issues (60, plus any pinned one) with
   level filter and search.
 * **FR-VIEW-6** Right-clicking a row shall select it: it becomes a histogram item and a row of the selected items
   table.
+* **FR-VIEW-8** While comparing two intervals, the page shall show the change from A to B: the statistics, the
+  operations / apps / types table and its totals (A's, B's and the change), the selected items, the warnings and
+  errors, the slow queries, and an item's form (its numbers, details behind the grouping, durations of both
+  overlaid, lines logged during it, operations); each number computed in its own interval. A toggle shall show the
+  change as B − A or as a share of A, and the tables shall sort by it, up or down; hovering a change shall show A's
+  and B's values. A row of one interval only shall be marked new or gone, and one whose interval sent only its top
+  rows, unknown. The raw lines shall be A's or B's (a switch). The histogram shall shade B apart from A, and *Focus*
+  shall show A and B side by side with the time between them cut out and marked, also before the focused timeline
+  arrives. Export HTML shall carry the comparison; the summary and text exports shall hold A.
+* **FR-VIEW-9** A *Server events* statistic of General Info shall count the server events of the span; its button shall open
+  a form (no panel on the page) whose *Events* tab lists one row per kind of server event and one for
+  the requests stalled (count, workers, databases, first, last); clicking a row shall open the kind's form: its
+  numbers and a table of every event of the kind (the stalls: every span). Clicking an event there (or its mark in
+  the workers' chart) shall open its form with its raw log lines; the workers killed form shall also group the kills
+  by the last line their worker logged (kills, share of the kills, workers; sorted by the share), whose
+  rows filter the kills (`kill_last`); right-clicking events shall select
+  any number of them (the domain's `event` term) without changing the time interval, both charts marking them and
+  the workers' chart listing them, with zoom and deselect buttons. The histogram shall mark the events of the chosen
+  kinds and, when asked, the downtime. A *Workers* chart, the second tab of the *Server events* form, shall show
+  one row per worker process over the shown span (one per worker slot past 60 processes), per minute, and every
+  call when the span is 6 hours or less, leaving no time out; a worker killed at its time limit shall end with a
+  mark and the request it was stuck in drawn up to the kill; downtime (restarts, database connection errors,
+  gateway errors, silences of 5 minutes or more) shall show as bands; a stack dump shall
+  show, per worker, what it was running and since when. A *Cron workers* chart, the third tab, shall show the same
+  for the cron runs alone, one row per process that ran crons, colored by the database each run was for (with
+  databases picked: theirs in one color, every other database's in gray, all of them shown), and a
+  table of every database of the logs (ignoring the databases picked, following the time interval) with their
+  successful and failed cron runs per day on average over the span shown (never a total, never a column per
+  day); while comparing, those of A, of B (over each interval's length) and the change. The chart's subtitle shall say how many
+  cron worker slots ran at once and, when more processes took turns in them, how many and how many were killed.
 * **FR-VIEW-7** Slow queries shall follow the file, database and time-interval selection and the domain (kind
-  `slow_query`). The table shall list them *By slow query*, one row per shape (the runs of one query, literals aside;
-  the 5,000 with the most time), sortable and searchable; right-clicking one shall select it as a histogram item.
+  `slow_query`). The *Slow queries* statistic of General Info shall open a form (no panel on the page) whose first tab lists them, one row per shape
+  (the runs of one query, literals aside; the 5,000 with the most time), sortable and searchable; right-clicking one
+  shall select it as a histogram item. A
+  first row, *slow queries total*, shall open every run grouped by the tables its SQL reads or writes (a query in
+  the group of each table it names), with read / write, distinct queries, runs, time and its share; a query's page
+  shall list its tables. Selecting the total row shall plot every slow query as one histogram item; picking tables
+  on its page shall keep only their slow queries (`sq_table`) in the table, the total and the histogram.
 
 #### 3.2.7 Detail pages (FR-DET)
 
 * **FR-DET-1** Opening an operation, app or type shall show its numbers, example lines, the details behind the
-  grouping (most frequent values first, with counts and average seconds), its operations (app / type), the lines
-  logged while it ran and the users / records they name, and its raw lines.
-* **FR-DET-2** Opening an issue shall show its numbers, details, the operations it was logged during and its
-  occurrences.
-* **FR-DET-6** Opening a slow query shall show its SQL highlighted (laid out, or as logged), the runs of its shape
+  grouping (most frequent values first, with counts and average seconds), its failures (by cause, by failing HTTP
+  status, the ERROR / CRITICAL messages logged while its calls ran), its operations (app / type: with the table's
+  columns, its own choice of them and its own sort), the lines logged while it ran and the users / records they name,
+  and its raw lines. Its *Histogram* shall show when its calls happened over the time interval (or the whole log) and
+  how long they took; picking two bars of the latter (or one twice) shall keep only the calls in the spans from one to
+  the other, as the *Request time* histogram does for every request.
+* **FR-DET-2** Opening an issue shall show its numbers, details, the operations it was logged during, when it was
+  logged over the time interval and its occurrences.
+* **FR-DET-6** Opening a slow query shall show its SQL highlighted (laid out, or as logged), the runs of its shape (when they ran, how long)
   and the requests and jobs of its database that overlapped it. An operation, app or type's lines logged during it
   shall include the slow queries that overlapped its calls, matched by time and database.
 * **FR-DET-3** Raw lines shall be listed in log order, or slowest first for operations, up to 200, honoring the
   selection and every filter; they shall be re-read from the files in parallel, only over the chunks that overlap
   the interval.
 * **FR-DET-4** *Log around it* shall show up to 200 lines on either side of an occurrence, color coded (the
-  occurrence, other occurrences of the same item, its parent request, what was logged during it), with copy.
+  occurrence, other occurrences of the same item, its parent request, what was logged during it; inside a line, its
+  header's parts and the strings, addresses, statuses, numbers and exceptions of its message), with copy; the
+  lines of the databases left out shall not be shown.
 * **FR-DET-5** A file deleted from disk after loading shall be reported as such when its lines are needed.
 
 #### 3.2.8 Export and import (FR-EXP)
@@ -502,6 +564,7 @@ SELECT ...
 | distinct values kept per detail | 200 (the rest counted as "(other values)") |
 | values shown per detail | 12 |
 | clients with activity over time | 500 |
+| client IPs with their totals (the *Filter by IP* list), per parsed piece | 50,000 |
 | untimed line shapes kept per operation | 25 |
 | raw occurrences listed | 200 |
 | context lines on either side | 200 |
@@ -517,17 +580,24 @@ SELECT ...
 | `GET /api/files` | loaded files |
 | `POST /api/files` | upload files (multipart, field `files`) |
 | `DELETE /api/files/<id>` | unload a file |
+| `POST /api/live` | watch a log file of this machine (`{"path"}`, loopback only) |
+| `POST /api/live/<id>` | read what was appended to a watched file (`{"changed"}`) |
+| `DELETE /api/live/<id>` | stop watching a file; it stays loaded |
 | `POST /api/reset` | unload everything, clear every setting |
 | `GET /api/only_db`, `POST /api/only_db` | read / set the only-read database (`{"db": "name"}`, `""` for every database) |
 | `GET /api/analyze` | statistics, tables, histogram for the selection (`init`, `rows`, `hist`, `pins` besides the selection) |
 | `GET /api/detail` | an operation / app / type's detail page (`by`, `name`) |
 | `GET /api/issue_detail` | an issue's detail page (`level`, `logger`, `message`) |
-| `GET /api/timeline` | the focused histogram (`issues`, `pin_op`) |
+| `GET /api/clients` | what each client IP of the selection did (the *Filter by IP* statistic) |
+| `GET /api/timeline` | the focused histogram (`issues`, `pin_op`; `from2` / `to2`: a compared interval, shown beside the first) |
+| `GET /api/workers` | the whole server's workers' chart for the selection (`cron=1`: the cron runs alone, by database) |
+| `GET /api/cron_days` | every database's successful and failed cron runs per day, over the selected files and time interval |
 | `GET /api/op_lines` | raw lines of an operation / app / type (`order=slow` for slowest first) |
 | `GET /api/issue_lines` | occurrences of an issue |
 | `GET /api/issue_context` | lines around one occurrence |
+| `POST /api/open_lnav` | open a loaded file in lnav at one line, in a terminal of this machine (loopback only) |
 | `GET /api/slowq` | a slow query's page (`id`); with `running=1`, the requests and jobs that overlapped it |
 | `GET /api/op_slowq` | the slow queries that overlapped an operation / app / type's calls (`by`, `name`) |
-| `GET /api/domain`, `POST /api/domain` | the page state as a domain; check and apply a domain (`{"domain": "..."}`) |
+| `GET /api/domain`, `POST /api/domain` | the page state as a domain (`from2` / `to2`: the compared interval); check and apply a domain (`{"domain": "..."}`) |
 | `GET /api/export` | the export summary (attachment) |
-| `GET /api/export_html` | the standalone HTML page of the selection (attachment; `view`, `pins`, `desc`) |
+| `GET /api/export_html` | the standalone HTML page of the selection (attachment; `view`, `pins`, `desc`; `from2` / `to2`: the compared interval) |

@@ -15,6 +15,7 @@ above it in this list:
     analysis         analyze() (the answer to /api/analyze) and the focused timeline()
     details          the details popup of one row
     slowq_detail     one slow query's form, what ran meanwhile
+    workers          the workers panel: the whole server's workers, minute by minute, and their calls
     scrub            blanking and pseudonymizing for the exports
     export_json      Export summary
     export_html      Export HTML
@@ -25,14 +26,15 @@ above it in this list:
     routes_files     routes: files, reset, the database to read
     routes_analysis  routes: analysis, details, timeline, domain
     routes_lines     routes: raw log lines
+    routes_live      routes: live mode, one log file watched as it grows
     routes_export    routes: the exports
     cli              the logtool command line
 """
 
 from . import (   # noqa: F401  (the routes_* modules add their routes to app)
     state, util, storage, parse_cache, loading, slowq, selection, results, durations, analysis, details, slowq_detail,
-    scrub, export_json, export_html, export_text, reqargs, domain_state, server, routes_files, routes_analysis,
-    routes_lines, routes_export, cli,
+    workers, scrub, export_json, export_html, export_text, reqargs, domain_state, server, routes_files, routes_analysis,
+    routes_lines, routes_live, routes_export, cli,
 )
 from .cli import main
 from .server import app

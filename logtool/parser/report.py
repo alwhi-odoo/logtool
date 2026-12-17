@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+from collections import Counter
+
 from .bucket import Bucket
 from .jobs import JOB_KINDS
+from .workers import EVENT_LABEL, Load, resolve_kills
 
 
 SLOW_QUERY_MS = 20.0        # above this, an individual query is doing real work
@@ -66,14 +69,40 @@ def write_report(prof, out):
         w("background jobs   : %s   (cron / automation / module loading: total time only, no SQL split)\n"
           % ", ".join("%s %d runs %.0f s" % (k, b.n, b.total) for k, b in sorted(jobs)))
     w("http status       : %s\n" % ", ".join("%s=%d" % kv for kv in prof.status.most_common(8)))
+    fails, causes = sum(b.fails for b in prof.fam.values()), Counter()
+    for b in prof.fam.values():
+        causes.update(b.fc or {})
+    all_calls = sum(b.n for b in prof.fam.values())
+    w("failures          : %d of %d calls (%.2f%%)%s\n" % (fails, all_calls, 100 * fails / (all_calls or 1),
+                                                         "   " + ", ".join("%s=%d" % kv for kv in causes.most_common()) if causes else ""))
+    load = Load()
+    for part in [prof] + list(prof.parts.values()):          # the whole server's (see workers.Load), wherever a piece left it
+        if part.load is not None:
+            load.merge(part.load)
+    resolve_kills(load)
+    rows = (load.rows or {}).values()
+    if rows:
+        cap = load.capacity()
+        w("workers           : peak %d HTTP calls in flight, %.1f busy on average in the minutes with calls%s  (whole server, every database)\n"
+          % (max(r[1] for r in rows), sum(r[0] for r in rows) / (60.0 * len(rows)),
+             ", %d workers" % cap if cap else ", threaded or one worker"))
+    if load.events:
+        kinds = Counter(e[1] for e in load.events)
+        w("server events     : %s\n" % ", ".join("%s=%d" % (EVENT_LABEL[k], n) for k, n in kinds.most_common()))
+        for e in sorted(load.events)[:20]:
+            w("   %s  %-16s worker %-8s %s\n" % (e[0].replace("T", " "), EVENT_LABEL[e[1]], e[2], e[4].strip()[:80]))
+            for line in (e[5] if len(e) > 5 else ()):             # what a killed worker logged during its last request
+                w("        %s\n" % line[:110])
+        if len(load.events) > 20:
+            w("   ...and %d more\n" % (len(load.events) - 20))
     unk = prof.fam.get("other")
     if unk:
         w("unclassified      : %d requests, %.0f s (%.1f%% of time) - see --unclassified\n"
           % (unk.n, unk.total, 100 * unk.total / tot))
     w("\n")
 
-    hdr = ("%9s %6s %6s %6s %8s %9s %7s %7s %8s %-11s %s\n" % (
-        "total_s", "%tot", "sql%", "py%", "calls",
+    hdr = ("%9s %6s %6s %6s %8s %7s %9s %7s %7s %8s %-11s %s\n" % (
+        "total_s", "%tot", "sql%", "py%", "calls", "fails",
         "avg_ms", "sql/req", "ms/qry", "max_s", "bottleneck", "operation"))
 
     def rows(items, label):
@@ -88,11 +117,11 @@ def write_report(prof, out):
             sqlpct = None if (b.unsplit and not split) else 100 * b.sql / (split or 1e-9)
             qpc = b.nq / b.n if b.n else 0
             msq = 1000 * b.sql / b.nq if b.nq else 0
-            w("%9.0f %5.1f%% %6s %6s %8d %9.1f %7.1f %7.1f %8.1f %-11s %s\n" % (
+            w("%9.0f %5.1f%% %6s %6s %8d %7d %9.1f %7.1f %7.1f %8.1f %-11s %s\n" % (
                 b.total, 100 * b.total / tot,
                 "-" if sqlpct is None else "%.0f%%" % sqlpct,
                 "-" if sqlpct is None else "%.0f%%" % (100 * b.py / (b.total or 1e-9)),
-                b.n, 1000 * b.total / b.n, qpc, msq, b.mx,
+                b.n, b.fails, 1000 * b.total / b.n, qpc, msq, b.mx,
                 verdict(sqlpct, qpc, msq), name[:56]))
         w("\n")
 
@@ -110,6 +139,7 @@ def write_report(prof, out):
                 merged.unsplit += v.unsplit
                 merged.nq += v.nq
                 merged.errors += v.errors
+                merged.fails += v.fails
                 merged.mx = max(merged.mx, v.mx)
                 merged.sample.extend(v.sample[:50])
             fams.append(("(%d types with fewer than %d calls each - mostly scanner "
@@ -207,5 +237,7 @@ def as_rows(prof, scopes=("family", "app", "operation"), limit=None):
                                       b.nq / b.n if b.n else 0,
                                       1000 * b.sql / b.nq if b.nq else 0),
                 "http_5xx": b.errors,
+                "fails": b.fails,
+                "fail_pct": round(100 * b.fails / b.n, 2) if b.n else 0,
             })
     return out

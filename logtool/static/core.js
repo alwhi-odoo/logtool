@@ -21,10 +21,25 @@ const state = {
     dbInit: false,                       // first load picks the busiest database
     anchor: null,                        // {from, to} of the first bar clicked, while a second click may still extend it
     interval: null,                      // null = whole selection, else {from, to} in unix seconds, to exclusive
+    // comparing two intervals (compare.js): the time interval is A, always the earlier one, and cmp is B
+    cmp: null,                           // B: {from, to} like interval, or null
+    cmpData: null,                       // /api/analyze response for B (its rows in cmpRows)
+    cmpRows: null,
+    cmpRowsKey: null,
+    cmpView: "delta",                    // "delta" while comparing; onSide() sets "A" or "B" for a moment (compare.js)
+    cmpMeasure: store.get("cmpMeasure", "abs") === "pct" ? "pct" : "abs",   // the changes as "abs" B − A, or "pct" of A
+    cmpArm: false,                       // "Compare" pressed: the next range drawn on the histogram is B
+    dsort: {key: "total_s", dir: -1},    // the sort of the delta tables, by the change: -1 the biggest increase first
+    dsortSq: {key: "total_s", dir: -1},
+    dsortIssues: -1,
     data: null,                          // last /api/analyze response
     rowsAll: null,                       // every operation row of the current selection (kept between responses)
     rowsKey: null,
     hidden: {hist: store.get("hideHist", false), table: store.get("hideTable", false), issues: store.get("hideIssues", false), sel: store.get("hideSel", false)},
+    markers: new Set(),                  // the server events marked on the histogram (see EVENT_KIND)
+    selEvents: [],                       // the server events selected in the table: [[stamp "YYYY-MM-DD HH:MM:SS", kind, worker]]
+    sqTables: [],                        // the slow queries kept: those reading or writing one of these tables (the domain's sq_table)
+    killLast: [],                        // the workers killed kept: those whose last line is one of these (the domain's kill_last)
     sort: {key: "total_s", dir: -1},
     filter: "",
     // chart items besides "total": search terms / table rows [{by: null|"operation"|"app"|"family", term, label, bars, lines, hue}]
@@ -39,16 +54,20 @@ const state = {
     factFilters: [],                     // values picked in the details behind a row (see toggleFact)
     extraDomain: null,                   // the rest of the filter editor's domain: a prefix list the server evaluates per occurrence
     ips: [],                             // client addresses the whole report is narrowed to (the domain's "ip", see setIps)
-    tableGroup: ["operation", "app", "family", "slowq"].includes(store.get("tableGroup")) ? store.get("tableGroup") : "operation",
+    tableGroup: ["operation", "app", "family"].includes(store.get("tableGroup")) ? store.get("tableGroup") : "operation",
     sqSort: {key: "total_s", dir: -1},   // the slow-query table's own sort (its columns are not the operations')
+    sqFilter: "",                        // the slow-query table's own search
     issueLevel: "all",
     issueFilter: "",
     histFit: store.get("histFit", true),    // squeeze every bucket into the panel width instead of scrolling
     tz: store.get("tz", "UTC"),          // display-only: relabels the histogram, logs stay parsed and filtered in UTC
 };
 let analyzeSeq = 0;
-const DEFAULT_HIDDEN = ["pct_sql_within_op", "pct_python_within_op", "http_5xx", "bottleneck"];
+const DEFAULT_HIDDEN = ["http_5xx", "bottleneck", "family", "sql_s", "python_s", "fails", "ms_sql_per_query"];
 state.hiddenCols = new Set(Array.isArray(store.get("hiddenCols")) ? store.get("hiddenCols") : DEFAULT_HIDDEN);   // like an Odoo list view
+// the operations table of an app's / type's form: its own columns and sort, like the main table's
+state.formCols = new Set(Array.isArray(store.get("formCols")) ? store.get("formCols") : DEFAULT_HIDDEN);
+state.formSort = {key: "total_s", dir: -1};
 
 /* ---------------------------------------------------------------------- *
  * formatting
@@ -88,6 +107,7 @@ const dbLabel = n => n === "-" ? "None" : n;
  * ---------------------------------------------------------------------- */
 const SCALES = {
     pct_of_total_time: {lo: 1, hi: 15, unit: "%", why: "share of all request time"},
+    fail_pct: {lo: 0.5, hi: 20, unit: "%", why: "share of its calls that failed"},
 };
 const TONE = {calls: "#6ea0ff", avg_ms: "#e6c15a"};
 
@@ -103,9 +123,9 @@ function heat(v, sc) {
  * ---------------------------------------------------------------------- */
 const COLS = [
     {key: "operation", label: "operation", cls: "op",
-     desc: "The specific thing being timed: a request such as <b>call_kw sale.order.action_confirm</b> or <b>/shop/&lt;slug&gt;</b> (ids, tokens and slugs are collapsed so one page is one row), or a background job such as <b>cron: Mail: Email Queue Manager</b>."},
+     desc: "The specific thing being timed: a request such as <b>call_kw sale.order.action_confirm</b> or <b>/shop/&lt;*&gt;</b> (ids, tokens and slugs are collapsed so one page is one row), or a background job such as <b>cron: Mail: Email Queue Manager</b>."},
     {key: "family", label: "type", cls: "l",
-     desc: "What kind of work this is: <b>ui.read</b> / <b>ui.write</b> / <b>ui.action</b> (buttons, workflow steps) / <b>ui.method</b> / <b>ui.onchange</b> / <b>ui.load</b> (web client start-up), <b>api.*</b> (XML-RPC, JSON-RPC), <b>auth</b>, <b>report</b>, <b>import</b>, <b>export</b>, <b>assets</b>, <b>messaging</b> (bus, discuss), <b>website</b>, <b>controller</b> (other module routes), <b>not-found</b> (404s), <b>probe</b> (scanners), <b>internal</b>, and the background jobs <b>cron</b>, <b>automation</b>, <b>module-load</b>."},
+     desc: "What kind of work this is: <b>ui.read</b> / <b>ui.write</b> / <b>ui.action</b> (buttons, workflow steps) / <b>ui.method</b> / <b>ui.onchange</b> / <b>ui.load</b> (web client start-up), <b>api.*</b> (XML-RPC, JSON-RPC), <b>auth</b>, <b>report</b>, <b>import</b>, <b>export</b>, <b>assets</b>, <b>messaging</b> (bus, discuss), <b>website</b>, <b>controller</b> (other module routes), <b>not-found</b> (404s), <b>probe</b> (scanners), <b>internal</b>, and the background jobs <b>cron</b>, <b>automation</b>, <b>module-load</b>, <b>shutdown</b>."},
     {key: "app", label: "app", cls: "l",
      desc: "Which Odoo app owns the work: the module prefix of the model (<b>sale</b>.order, <b>stock</b>.picking), the module that owns the URL, or the prefix of a cron job's name (<b>Mail</b>: Email Queue Manager). <b>web</b> is the core client, <b>base</b> is settings, users and technical models."},
     {key: "total_s", label: "total s", f: fSec,
@@ -122,6 +142,10 @@ const COLS = [
      desc: "Python time as a percentage of <i>this operation's</i> own total time."},
     {key: "calls", label: "calls", f: nf0.format.bind(nf0), tone: true,
      desc: "Number of requests of this operation."},
+    {key: "fails", label: "fails", f: nf0.format.bind(nf0),
+     desc: "Calls that failed: an HTTP 5xx, a 4xx other than 404, an <b>ERROR</b> logged while it ran, or a cron / automation run that ended <i>failed</i> or was killed. Odoo answers a failed RPC call (UserError, AccessError ...) with HTTP 200, so the ERROR it logs is what finds most of them. A call counts once, whatever the cause. The row's <b>Failures</b> tab says why."},
+    {key: "fail_pct", label: "fail %", f: fPct, color: true,
+     desc: "Share of this operation's calls that failed: <b>fails ÷ calls</b>."},
     {key: "avg_ms", label: "avg ms", f: v => nf0.format(v), tone: true,
      desc: "Mean time per call in milliseconds: <b>total time ÷ calls</b>."},
     {key: "p95_s", label: "p95 s", f: fSec,

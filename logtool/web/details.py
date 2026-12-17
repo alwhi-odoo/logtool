@@ -1,4 +1,5 @@
-"""What the details popup of one row shows: example lines, untimed lines, facts, durations, requests during a cron.
+"""What the details popup of one row shows: example lines, untimed lines, facts, durations, requests during a cron;
+and what each client IP of the selection did (the "Filter by IP" statistic).
 """
 
 from __future__ import annotations
@@ -9,10 +10,10 @@ import sys
 from . import state
 from .. import profiler as olp
 from .durations import DUR_EDGES, _bin_add, _bins, _durations
-from .results import _facts_json, _ip_logins, _span
+from .results import NICE_MIN, _add_fails, _add_hist, _facts_json, _ip_logins, _rebin, _span
 from .selection import _carried, _check_on_disk, _heavy, _pieces, _prof_for, _select
 from .state import LOCK, NOFILT
-from .util import _stamp_secs
+from .util import _iso, _stamp_secs
 
 
 MAX_EXAMPLES = 3        # operations of an app / type whose slowest log line is shown
@@ -49,6 +50,29 @@ def _sources(prof, ops, calls):
         e["avg_ms"] = round(1000 * e.pop("secs") / e["runs"], 1) if e["runs"] else None   # of the requests / jobs that logged it
         e["ops"] = sorted(e["ops"].items(), key=lambda kv: -kv[1])[:3]
     return {"total": sum(e["n"] for e in out), "distinct": len(out), "items": out}
+
+
+def _failures(prof, ops):
+    """Why the calls of `ops` failed (see facts.failure in the parser): how many, by cause, by failing HTTP status, and the
+    ERROR / CRITICAL messages logged while they ran (most frequent first)."""
+    causes, statuses, errors = {}, {}, []
+    for op in ops:
+        b = prof.det[op]
+        for c, n in (b.fc or {}).items():
+            causes[c] = causes.get(c, 0) + n
+        for st, n in b.st.items():
+            if st[:1] == "5" or (st[:1] == "4" and st != "404"):
+                statuses[st] = statuses.get(st, 0) + n
+    want = set(ops)
+    for key, during in prof.issue_ops.items():
+        n = sum(c for op, c in during.items() if op in want)
+        if n and key[0] != "WARNING":
+            errors.append({"level": key[0], "logger": key[1], "message": key[2], "n": n})
+    errors.sort(key=lambda e: -e["n"])
+    return {"fails": sum(prof.det[op].fails for op in ops),
+            "causes": sorted(causes.items(), key=lambda kv: -kv[1]),
+            "statuses": sorted(statuses.items(), key=lambda kv: -kv[1]),
+            "errors": errors[:50], "errors_n": len(errors)}
 
 
 def _group_ops(prof, by, name):
@@ -105,6 +129,39 @@ def request_durations(exclude_db, exclude_file, interval, flt=NOFILT):
                                          if prof.det_fam.get(op) not in olp.JOB_KINDS])}
 
 
+MAX_CLIENT_ROWS = 500   # client IPs listed by the "Filter by IP" statistic (the busiest)
+
+
+def clients(exclude_db, exclude_file, interval, flt=NOFILT):
+    """What each client IP of the selection did (see Profile._client: assets and scanner probes left out): {"ips",
+    "requests", "seconds", "avg_requests", "avg_seconds", "avg_span_s", "other" (requests of the
+    IPs past IP_KEEP in a parsed piece, not told apart), "rows": the busiest MAX_CLIENT_ROWS [{"ip", "requests", "seconds",
+    "avg_ms", "first", "last", "span_s" (first to last minute), "sessions",
+    "logins"}]}."""
+    with LOCK:
+        _, inc, _, exclude_db = _select(exclude_db, exclude_file, False)
+        ids, excl = tuple(f["id"] for f in inc), frozenset(exclude_db)
+        prof = _heavy(_prof_for(inc, ids, excl, interval, flt))
+        logins, sessions = _ip_logins(prof), {}
+        for c in prof.clients:                                  # (ip + session from 19.4: the CLIENT_KEEP first only)
+            ip, _, sess = c.partition(" ")
+            if sess:
+                sessions[ip] = sessions.get(ip, 0) + 1
+        totals = sorted(prof.ip_totals.items(), key=lambda kv: (-kv[1][0], kv[0]))
+        every = sum(int(v[0]) for h in prof.clients.values() for v in h.values())   # the same requests, every one
+        other = max(0, every - sum(t[0] for _, t in totals))   # those of IPs past IP_KEEP in a piece: not told apart
+    rows = []
+    for ip, (n, secs, lo, hi) in totals:
+        rows.append({"ip": ip, "requests": n, "seconds": round(secs, 3), "sessions": sessions.get(ip, 0),
+                     "avg_ms": round(1000 * secs / n, 1) if n else 0, "first": _iso(lo * 60)[:16], "last": _iso(hi * 60)[:16],
+                     "span_s": (hi - lo + 1) * 60, "logins": logins.get(ip, [])[:5]})
+    n = len(rows)
+    avg = lambda k: round(sum(r[k] for r in rows) / n, 3) if n else 0   # noqa: E731
+    return {"ips": n, "requests": sum(r["requests"] for r in rows), "seconds": round(sum(r["seconds"] for r in rows), 3),
+            "avg_requests": avg("requests"), "avg_seconds": avg("seconds"),
+            "avg_span_s": avg("span_s"), "other": other, "rows": rows[:MAX_CLIENT_ROWS]}
+
+
 def cron_requests(name, exclude_db, exclude_file, interval, flt=NOFILT):
     """The requests that ran while cron operation `name` was running, re-found by re-reading the loaded files: a
     request counts when its span (its end, less its duration) overlaps a run's, to the second. {"runs", "requests",
@@ -147,6 +204,21 @@ def cron_requests(name, exclude_db, exclude_file, interval, flt=NOFILT):
             "durations": {"bins": _bins(counts), "estimated": False}}
 
 
+MAX_FORM_BINS = 400     # a form's requests-over-time chart: at most this many buckets sent
+
+
+def _timeline(bs):
+    """When the calls of one or more operations happened: {"base": minutes per bucket, "rows": [[bucket start minute,
+    calls, sql s, py s, unsplit s, failed]]}, at most MAX_FORM_BINS buckets (see _rebin)."""
+    total, fails = {}, {}
+    for b in bs:
+        _add_hist(total, b.hist)
+        _add_fails(fails, b.fh)
+    span = (max(total) - min(total) + 1) if total else 1
+    base = next((n for n in NICE_MIN if span / n <= MAX_FORM_BINS), NICE_MIN[-1])
+    return {"base": base, "rows": _rebin(total, base, fails)}
+
+
 def _detail(prof, by, name, facts, logged=()):
     """What the popup of one operation / app / type shows: example log lines and the untimed lines matched to it.
     logged: the details of the lines logged while it ran (users, records), like facts but from those lines."""
@@ -158,7 +230,7 @@ def _detail(prof, by, name, facts, logged=()):
         first, last, active = _span(b)
         return {"found": True, "by": by, "name": name, "examples": _examples(name, b),
                 "top_ops": [], "sources": _sources(prof, [name], b.n), "facts": facts, "logged_facts": logged,
-                "durations": _durations([b]),
+                "durations": _durations([b]), "failures": _failures(prof, [name]), "timeline": _timeline([b]),
                 "calls": b.n, "first": first, "last": last, "active_minutes": active}
     first, last, active = _span(*(prof.det[op] for op in ops))
     calls = sum(prof.det[op].n for op in ops)
@@ -170,7 +242,8 @@ def _detail(prof, by, name, facts, logged=()):
                         for op in ops],
             "ops_n": len(ops),
             "sources": _sources(prof, ops, calls),
-            "durations": _durations([prof.det[op] for op in ops]),
+            "durations": _durations([prof.det[op] for op in ops]), "failures": _failures(prof, ops),
+            "timeline": _timeline([prof.det[op] for op in ops]),
             "facts": facts, "logged_facts": logged, "calls": calls,
             "first": first, "last": last, "active_minutes": active}
 

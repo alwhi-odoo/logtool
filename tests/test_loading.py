@@ -305,3 +305,13 @@ def test_a_slow_query_log_unloaded_while_it_loads_leaves_nothing_behind(c):
         web.state.ORDER.remove(rec["id"])
     web.loading._load_pending()
     assert rec["id"] not in web.state.SLOWQ, list(web.state.SLOWQ)
+
+
+@case
+def test_ids_slugs_and_tokens_of_one_route_are_one_operation(c):
+    hit = ('2026-09-14 13:05:09,123 4242 INFO mydb werkzeug: 10.0.0.1 - - [14/Sep/2026 13:05:09] '
+           '"GET /shop/category/%s/page/2 HTTP/1.1" 200 - 5 0.1 0.2\n')
+    segs = ("7", "desks-7", "office-chairs-and-desks-7", "a1b2c3d4e5f6")
+    upload(c, "a.log", "".join(hit % s for s in segs).encode())
+    rows = analyze(c)[1]["view"]["rows"]
+    assert [(r["operation"], r["calls"]) for r in rows] == [("/shop/category/<*>/page/…", 4)], rows

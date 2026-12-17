@@ -12,7 +12,7 @@ import re
 #
 #   type       what mechanism is it?     ui.read, ui.action, api.write, report, assets, ...
 #   app        which Odoo app owns it?   sale, stock, account, website_sale, ...
-#   operation  the specific thing        "call_kw sale.order.action_confirm", "/shop/<slug>"
+#   operation  the specific thing        "call_kw sale.order.action_confirm", "/shop/<*>"
 #
 # Nothing here is tied to one database or one customer:
 #   * the app of an RPC call is the module prefix of its model (sale.order -> sale),
@@ -87,6 +87,9 @@ def _rpc_kind(channel, t):
 
 
 LANG_PREFIX = re.compile(r"^/[a-z]{2}(?:_[A-Z]{2})?(?=/)")
+# Odoo routes whose first segment looks like a language code: /ai/..., the portal's /my/..., hr's /hr/get_* (only
+# those: hr is also Croatian's code, /hr/shop/... a Croatian website page) and a module's files (/hr/static/...)
+ROUTE_2 = re.compile(r"^/(?:ai/|my/|hr/get_|[a-z]{2}/static/)")
 PROBE = re.compile(r"(^|/)(\.env|\.git|\.svn|\.aws|\.ssh|\.npmrc|\.htpasswd|\.pgpass|wp-|"
                    r"phpmyadmin|phpinfo|\.well-known|credentials|secrets?)|"
                    r"\.(php|zip|sql|tar|tgz|gz|bak|rar|7z|dump|tfstate|pem|jar|war|prisma|"
@@ -118,17 +121,15 @@ _SLUG_ID = re.compile(r"^(.+?)-\d+$")
 
 
 def _seg(s):
-    if s.isdigit():
-        return "<id>"
-    if _TOKEN.match(s) and any(c.isdigit() for c in s):
-        return "<token>"
-    if _SLUG_ID.match(s):
-        return "<slug>"
+    # One placeholder for ids, tokens and slugs: one Odoo route takes all three (/shop/12, /shop/chair-12), and a
+    # long slug looks like a token, so naming them apart split one page into several rows.
+    if s.isdigit() or _SLUG_ID.match(s) or (_TOKEN.match(s) and any(c.isdigit() for c in s)):
+        return "<*>"
     return s
 
 
 def _pattern(segs, depth=4):
-    """['shop','my-chair-12'] -> '/shop/<slug>'. Ids, tokens and slugs collapse; deep paths are cut."""
+    """['shop','my-chair-12'] -> '/shop/<*>'. Ids, tokens and slugs collapse; deep paths are cut."""
     out = [_seg(s) for s in segs[:depth]]
     return "/" + "/".join(out) + ("/…" if len(segs) > depth else "")
 
@@ -147,7 +148,7 @@ def classify(method, path, status=""):
     # Odoo prefixes website URLs with the language code (/en_US/shop/...). Strip it so
     # the same page does not split into one bucket per installed language.
     lang = LANG_PREFIX.match(p)
-    if lang and not p.startswith(("/web/", "/xmlrpc", "/jsonrpc", "/json/")):
+    if lang and not ROUTE_2.match(p) and not p.startswith(("/web/", "/xmlrpc", "/jsonrpc", "/json/")):
         p = p[lang.end():] or "/"
 
     # Vulnerability scanners generate a long tail of junk paths.

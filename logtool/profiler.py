@@ -61,7 +61,7 @@ if __name__ == "__main__" and not __package__:      # run as a plain script (pyt
 # lines: header formats, access line, timestamps
 from .parser.lines import (   # noqa: F401
     ACCESS, ACCESS_LOGGERS, ANSI, DATEISH, EXC_LINE, HEADERS, ISSUE_LEVELS, LOGIN_MSG, SERVER_ACTION,
-    TRACE_CALL, TRACE_KEEP, TRACE_LEVELS, TRACE_LINE, TRACE_PREFIX, normalize, stamp_minute,
+    TRACE_CALL, TRACE_KEEP, TRACE_LEVELS, TRACE_LINE, TRACE_PREFIX, _parse_header_g, normalize, stamp_minute,
 )
 # logio: reading log files, whole or one chunk
 from .parser.logio import READ_ERRORS, opener   # noqa: F401
@@ -85,13 +85,17 @@ from .parser.jobs import (   # noqa: F401
 )
 # bucket: the numbers of one operation
 from .parser.bucket import Bucket, PackedHist, _pack   # noqa: F401
+# workers: the whole server's load per minute, its workers, its own events
+from .parser.workers import (   # noqa: F401
+    EVENT_KINDS, EVENT_LABEL, KILL_LIMIT, Load, down_spans, event_level, resolve_kills, server_event,
+)
 # report: text report, rows
 from .parser.report import CHATTY_QUERIES, SLOW_QUERY_MS, as_rows, verdict, write_report   # noqa: F401
 # profile: the accumulator
 from .parser.profile import Profile   # noqa: F401
 # scan: raw lines, re-read on demand
 from .parser.scan import (   # noqa: F401
-    mark_context, occurrence_context, read_context, scan_issue_occurrences, scan_op_occurrences,
+    last_key, mark_context, occurrence_context, read_context, scan_event_lines, scan_issue_occurrences, scan_op_occurrences,
 )
 # domain: the domain filter: fields, validation, tree
 from .parser.domain import (   # noqa: F401
@@ -106,7 +110,7 @@ from .parser.domain_eval import dom_compile, extra_pred   # noqa: F401
 from .parser.domain_filters import dom_render, dom_split, dom_view_terms   # noqa: F401
 # slowq: PostgreSQL slow-query logs
 from .parser.slowq import (   # noqa: F401
-    SQ_HEAD, SQ_NAME, SQ_SEP, SQ_SNIFF, SQ_SQL_MAX, SlowQuery, sq_censor, sq_fields, sq_parse, sq_shape,
+    SQ_HEAD, SQ_NAME, SQ_SEP, SQ_SNIFF, SQ_SQL_MAX, SlowQuery, sq_censor, sq_fields, sq_parse, sq_shape, sq_tables,
     sq_sniff,
 )
 # parallel: worker pool, chunks, profile_files

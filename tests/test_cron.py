@@ -61,6 +61,17 @@ def test_a_cron_run_killed_by_the_worker_timeout_counts(c):
     assert out == [(3, 900.5, "mydb"), (5, 2.0, "mydb")], out
 
 
+
+@case
+def test_a_cron_run_killed_with_the_19_server_logger_counts(c):
+    # 19.x suffixes the server's logger with its class: odoo.service.server.PreforkServer, .WorkerCron
+    upload(c, "f.log", KILLED.replace(b"odoo.service.server:", b"odoo.service.server.PreforkServer:"))
+    j = analyze(c)[1]
+    row = next(r for r in j["view"]["rows"] if r["operation"] == "cron: Procurement: run scheduler")
+    assert row["calls"] == 2 and row["max_s"] == 900.5, row
+    assert j["view"]["stats"]["server"]["events"] == {"kill": 2}, j["view"]["stats"]["server"]   # the server events too
+
+
 START_6100 = (b"2026-09-14 22:55:00,000 6100 INFO mydb odoo.addons.base.models.ir_cron: Job 'Procurement: run scheduler' (5) "
               b"starting \n")
 KILL_6100 = b"2026-09-14 23:10:00,500 100 ERROR ? odoo.service.server: WorkerCron (6100) timeout after 900s \n"
@@ -90,6 +101,31 @@ def test_a_cron_run_killed_in_the_next_log_file_counts(c):
     assert detail(c, "operation", op, ff.replace("killed (timeout)", "fully done"))[1]["found"] is False
     assert op not in rows("&ip=10.0.0.1")                    # a job has no client
     assert detail(c, "operation", op, "&exclude_db=-")[1]["calls"] == 1
+
+
+@case
+def test_a_cron_run_killed_in_the_next_file_is_no_raw_line_of_another_database(c):
+    # the raw lines listed the run carried from the other file whatever the databases picked
+    from urllib.parse import quote
+    upload(c, "a.log", START_6100)
+    upload(c, "b.log", NOISE.replace(b" mydb ", b" otherdb ") + KILL_6100)
+    op = "cron: Procurement: run scheduler"
+    lines = lambda q: c.get("/api/op_lines?by=operation&name=%s%s" % (quote(op), q)).get_json()
+    rows = lambda q: {r["operation"] for r in c.get("/api/analyze?" + q).get_json()["view"]["rows"]}
+    analyze(c)
+    assert op in rows("exclude_db=otherdb") and len(lines("&exclude_db=otherdb")) == 1
+    assert op not in rows("exclude_db=mydb") and lines("&exclude_db=mydb") == [], lines("&exclude_db=mydb")
+
+
+@case
+def test_a_cron_run_killed_in_the_next_file_is_on_the_cron_workers_panel(c):
+    # the run was counted in the table but its worker drew no busy time: the panel showed it idle
+    upload(c, "a.log", START_6100)
+    upload(c, "b.log", NOISE + KILL_6100)
+    for q in ("", "&exclude_db=mydb"):                                    # every database's, whatever is picked
+        analyze(c, q)
+        rows = [(w["busy_s"], w["calls"]) for w in c.get("/api/workers?cron=1" + q).get_json()["workers"]]
+        assert rows == [(900.5, 1)], (q, rows)
 
 
 @case

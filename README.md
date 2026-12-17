@@ -14,8 +14,8 @@ Everything runs on your machine: the logs never leave it.
 ![logtool's main page: files and databases, general statistics and the requests-over-time histogram](img/img_1.png)
 
 * **Operations, apps and types.** Every request is grouped into an operation (`call_kw sale.order.action_confirm`,
-  `/shop/<slug>`, `cron: Mail: Email Queue Manager`), the Odoo app that owns it, and the kind of work (`ui.read`,
-  `api.write`, `report`, `assets`, ...). Cron jobs, automation rules and module loading join the same tables.
+  `/shop/<*>`, `cron: Mail: Email Queue Manager`), the Odoo app that owns it, and the kind of work (`ui.read`,
+  `api.write`, `report`, `assets`, ...). Cron jobs, automation rules, module loading and server shutdowns join the same tables.
   A cron run whose worker was killed at its time limit (`WorkerCron (1234) timeout after 900s`) logs no end line;
   it still counts, from its `starting` line to the kill, with status `killed (timeout)`, also when the two lines are
   in different log files (a daily rotation in between).
@@ -24,6 +24,19 @@ Everything runs on your machine: the logs never leave it.
 * **Histogram.** Requests and time over the whole log or any interval, down to 1-minute buckets.
 * **Warnings and errors.** Grouped by message template, traced back to the request and the client they were
   logged during.
+* **Failures.** Every operation's failed calls and their share of its calls: an HTTP 5xx, a 4xx other than 404, an
+  ERROR logged while it ran, or a cron / automation run that failed or was killed. Odoo answers a failed RPC call
+  (a `UserError`, an `AccessError`) with HTTP 200, so the ERROR it logs is what finds most of them.
+* **Workers and server events.** How busy the server's workers were (on average, and the most calls in flight
+  at once, against how many workers there are), one row per worker slot over time, and the server's own events
+  (restarts, registry loads, workers killed or recycled), listed and marked on the histogram. For the whole server.
+* **Slow-query logs.** PostgreSQL's `pg_slow_queries.log` loads like any log, alone or beside the Odoo logs: its
+  queries are grouped by shape and by the tables they read or write, and matched by time to the requests and jobs
+  that ran meanwhile ([Slow-query logs](#slow-query-logs)).
+* **Compare mode.** Pick a second time interval and every statistic, table and form shows the change from the first
+  to the second, as a value (`+120`) or a percentage (`+35%`) ([Comparing two intervals](#comparing-two-intervals)).
+* **Live log mode.** Point logtool at the log file a running Odoo writes to, and the page follows it as it grows,
+  every 2 seconds, with a window of the last minute, 10 minutes or hour ([Live log](#live-log)).
 * **Details behind each row.** Client IPs, sessions, URLs, users and records that grouping collapsed. Click a value
   to filter by it.
 * **A filter language.** The whole page state as one Odoo-style domain ([FILTERS.md](FILTERS.md)).
@@ -57,7 +70,7 @@ cd logtool
 `logtool-report` commands into `~/.local/bin`, so they run from any directory. If that directory is not on your
 `PATH` yet, it is added to `~/.bashrc` / `~/.zshrc`: open a new terminal afterwards. Run it again to upgrade.
 `./install.sh --uninstall` removes everything it added. It also installs a release archive or wheel:
-`./install.sh logtool-1.3.0-py3-none-any.whl`, both attached to each release.
+`./install.sh logtool-1.4.0-py3-none-any.whl`, both attached to each release.
 
 Or with pip, in a virtualenv of your own (the commands then work while it is activated):
 
@@ -96,19 +109,35 @@ during* views use.
 
 ## Only read database
 
-A log of a multi-database server holds every database's lines. Set *Only read database* in the Databases box
+A log of a multi-database server holds every database's lines. Type a database in the Databases box's *Filter on db*
 (or start with `logtool --db NAME`) **before** loading the logs. Every other database's lines, tracebacks included,
 are then skipped as soon as their header is read, so a big log loads faster and takes less memory. Lines without
 a database (`?` / `None`, server start-up and the like) are always read. Changing it reads the loaded logs again.
 Reset clears it.
 
-*Find databases in a log file…* lists the databases of a plain or .gz log, with their line counts and a search
-box, without loading it. The file is read in the browser (about 200 MB a second) and is not uploaded. Click a
-database to read only that one. `logtool-report --only-db NAME` does the same for the text report.
+Once logs are loaded, the same box searches the databases: only the pills whose name holds what you type are shown
+(clicking them still includes or excludes them). Press Enter to read only the database typed: the loaded logs are
+read again. `logtool-report --only-db NAME` does the same for the text report.
+
+## Live log
+
+Start Odoo with `--logfile=/path/to/odoo.log`, then click **Live log** in the header before loading anything and give
+that path. logtool reads the file where it is (no copy) and every 2 seconds reads what Odoo appended: the
+statistics, the histogram, the tables and the errors follow, without the busy indicator. A line still being written waits for the next look; a
+file that shrinks (rotated, truncated) is read again from its start. Instead of a time interval, the histogram's
+**All · 1 min · 10 min · 1 h** buttons pick a window: the last minute, 10 minutes or hour by the clock (Odoo logs in
+UTC), moved on every 2 seconds whether or not anything was logged; when nothing was, the window is empty. Every panel
+follows it, as it would a time interval, and the histogram shows only it (focused, up to now, not shaded). While a
+*Raw log lines* tab is open the updates pause, so the occurrences and lines picked stay put (the header says so); they
+catch up as soon as you leave it. No comparison can be picked
+while live, and no other file added. **Stop** (next to the file name in the header) keeps the file loaded as it was
+last read, as an ordinary file. Only a browser on the machine logtool runs on can start it, as it reads a file
+there.
 
 ## How it filters
 
-`file -> database -> time interval`. Click a file or database to include or exclude it. Click two histogram bars
+`file -> database -> time interval`. Click a file or database to include or exclude it. In the filter editor the
+databases are written as those kept (`["database", "in", [...]]`), however many are left out. Click two histogram bars
 (or one bar twice), or type timestamps, to select a time interval. The first click only marks where it starts.
 
 On top of that, *item filters* narrow single items. In the details behind an operation, app, type or warning (see
@@ -118,10 +147,19 @@ second per 15 MB), and it applies everywhere: histogram, tables, statistics, raw
 are marked *filtered*. The top bar's *item filters* button opens a table of them all, to clear one value, one
 detail or everything. The histogram's key lists them too.
 
-To follow one client through the whole report, click *only this IP* next to an address in a *client IP* table. The
+To follow one client through the whole report, click its row in the list the *Filter by IP* statistic opens, or
+*only this IP* next to an address in a *client IP* table. The statistic says how many client IPs the selection has
+and what the average one did; its *List* button opens every IP (the busiest 500, searchable by IP or login) with its
+requests, their request time and average, how long it was active (first to last request) and the accounts that
+logged in from it (a column shown only when the log holds a login: the access lines do not name the user). The
 report then shows only that client's requests and the warnings and errors logged during them, with no cron jobs and
 no warnings logged outside a request. While this filter is on, the top bar shows a *Client IP: …* button. Click it to
-show every client again.
+show every client again (or click its *Filter by IP* row again: the list keeps every IP, the one picked marked).
+
+Whenever a filter is on (a time interval, item filters, custom conditions, a client IP, the kills or slow queries
+narrowed), the *Filter editor* statistic says **Filter active**. Picking files or databases is not a filter.
+
+Every table sorts by a column: click its header (numbers biggest first, text A to Z), again for the other way.
 
 The whole page state can also be read and written as one Odoo-style domain: *General Info → Filter editor*.
 Besides the filters above, it takes any condition on requests, jobs and warnings (`["http_status", ">=", 500]`,
@@ -133,8 +171,8 @@ search, and the collapsed panels. [FILTERS.md](FILTERS.md) documents the languag
 
 *Chart items & series* lists what the chart plots: **total** (everything selected) plus one item per search term
 (type it in the popup and press Enter), right-clicked table row or right-clicked warning / error. Each item has
-one checkbox per series, as bars and as lines: average ms and total ms (all, Python, SQL) and requests (a warning /
-error only has occurrences). New items start with bars of requests and a line of the average ms (a warning /
+one checkbox per series, as bars and as lines: average ms and total ms (all, Python, SQL), requests and failed
+calls (a warning / error only has occurrences). New items start with bars of requests and a line of the average ms (a warning /
 error: bars only). Total steps aside while other items are shown and comes back when they are removed. The key
 above the chart names every series shown.
 
@@ -144,11 +182,116 @@ log is. *Clear focus* shows the whole timeline again. *Fit all buckets* / *Scrol
 squeezing every bucket into the panel and keeping bars readable with a horizontal scroll. The timezone menu
 relabels the histogram only; everything else stays in the log's own clock.
 
+## Comparing two intervals
+
+With a time interval selected (A), select a second one (B) to compare with it: shift + click two histogram bars (or
+one twice), click *Compare…* and then two bars, or type it in the top bar's *B* boxes. The earlier of the two is
+always A. B is shaded orange on the histogram. Every other filter (files, databases, item filters, the filter
+editor) applies to both.
+
+The statistics, the tables and the forms then show the change from A to B. The **Δ value | Δ %** toggle in the
+top bar picks how: B's number minus A's (`+120`), or how much that is of A's (`+35%`). Hover a number to see A's and
+B's values and both measures. Each number is computed in its own interval: totals (total s, SQL s, Python s,
+calls, 5xx) are that interval's sums and are not scaled to the intervals' lengths, averages and shares (avg ms,
+p95, % tot, qry/call, ms/qry) are that interval's own. A share changes in points (`+1.2 pp`). The colors stay those
+of the table: calls blue, avg ms yellow, % tot from green to red (B's share).
+
+* **Tables.** Clicking a column header sorts by its change, the biggest increase first; click again for the biggest
+  decrease. An operation, app, type, warning or slow query found in only one interval is marked *new* or *gone*
+  (under Δ %, a new one counts as the biggest increase and a gone one as −100%). Each interval sends its busiest
+  5,000 operations (and 60 warnings): a row missing from a side whose list was cut there is marked *?*, its change
+  unknown. The footer has the totals of A, of B and their change, and the same three rows for the selected items.
+* **Forms.** An item's form shows the change in its numbers, the count of each value of its details in A and B,
+  the lines logged during it and its operations, the biggest change first. Its *Histogram* overlays how long the
+  calls took in A and in B, each as a share of its own calls. Its *Raw log lines* are A's or B's (a switch).
+* **Focus A and B** shows the two intervals side by side at the finer bucket sizes, the time between them cut out
+  and marked (`⋯ 1 h 10 m later ⋯`).
+* **Exports.** Export HTML carries the comparison. Export summary and Export text hold one interval: A.
+* In the filter editor, B is the `compare` term (FILTERS.md).
+
+*Clear B*, next to B in the top bar, stops comparing. *Clear* (next to A) and the histogram's *Clear interval* clear
+both.
+
+## Workers and server events
+
+This part is **experimental**: it is inferred from what the log happens to say, which differs between Odoo versions
+and hostings, so an event can be missed or misread. Its form says so; check the raw log lines before drawing
+conclusions.
+
+Workers are shared by every database of a server: a database waits when another one keeps them busy. So these
+count **the whole server**: every database of the selected files, whatever the Databases selection and the
+filters keep. The time interval applies.
+
+* **Peak, busy workers and worker count** (in the exports, no longer a statistic of the page): the most HTTP calls in
+  flight at one time (from every call's start, its end less its duration, and end), the average number of busy
+  HTTP workers (their busy time ÷ the span), and how many HTTP workers there are: the most worker processes that
+  ended a call in one minute (a threaded server runs every call in one process, so it has no such count). Cron
+  workers do not count; a call in flight across the border of two parsed chunks can be missed there.
+* **Server events**: `server start` (HTTP service running), `registry loaded`, `worker killed` (its time limit,
+  memory limit or CPU limit, or on Odoo.sh a signal from its supervisor, most often the memory limit), `worker recycled` (max requests or, for a cron worker, max age reached) and
+  `stack dump`. Odoo dumps every thread's stack on SIGQUIT (`odoo.tools.misc`), often just before a forced
+  restart: each worker's dump is an event saying what it was running (the URL, the user, the SQL and Python
+  seconds so far) or that it was idle, with the deepest frames of Odoo's code. The Workers panel marks it ◆ on the
+  worker's row and hatches the request it was running back to when it started: *why was the server restarted*
+  often reads off these rows. The **Server events** statistic of *General Info* counts them; its *List* button opens a form whose *Events* tab lists one row per kind
+  of event, and one for the requests stalled: how many, the workers and databases, the first and the last. Click a
+  row for the kind's form: those numbers and a table of every event of the kind (for the requests stalled, every
+  span). *Chart items & series* chooses which kinds the histogram marks (none by
+  default), and hovering a bar lists its events. Click an event in a kind's form (or a ✕ / ◆ in the workers' chart, or a selected
+  event's chip) to open its form: the message, what the worker was doing, and the raw log lines around it.
+  Odoo's own memory limit is logged once the worker's request ended (the worker then exits): the Workers chart
+  draws no stuck request before it. A worker killed at a limit Odoo logs at INFO (CPU time, memory) also counts as an ERROR among the warnings and
+  errors, like the timeouts and Odoo.sh kills that are logged as errors already. Right-click events to select them,
+  as many as you like (right-click again to deselect, or *Select* in the form): both charts mark them, the workers' chart lists them, and the filter editor writes them as
+  `["event", "in", [[time, kind, worker], ...]]`. Selecting never changes the time interval: *Zoom to selected* (in
+  the workers' chart) sets it to the selected events ±5 minutes; *Deselect all*, or ✕ on one, clears them.
+* **Worker killed**, always the first row of the Server events form: the kills of the span. Its form lists every
+  kill and, under *Last logged lines*, the last line each killed worker logged, grouped by its operation (an access or job line) or its message with numbers
+  as `#`, with the kills, their share of all the kills (sorted by it), and the workers. Click rows to keep only the
+  kills after those lines: an item filter (`["kill_last", "in", [...]]`) that narrows the event rows, the Workers
+  panel's ✕ and the histogram's kill markers, nothing else.
+* **Downtime**, as bands on the workers' chart and, with *downtime* checked in *Chart items & series*, on the
+  histogram: `restarting` (from the line before a server start to the start, when 30 seconds or more: a reload,
+  with traffic going on, is no downtime), `database unreachable`
+  (`OperationalError`, `InterfaceError`, `PoolError`, "could not connect to server", "the database system is
+  starting up", "Connection Pool Is Full", ...; less than two minutes apart, one span), `gateway errors` (requests
+  answered 502, 503 or 504), `Odoo.sh could not reach the server` (its `Platform cannot reach the instance`), `no log line at all` (5 minutes or more without a single line between two lines) and
+  `requests stalled` (a minute with under 20% of the requests of the median of the 15 minutes before, when that is 20
+  a minute or more: the log goes on, but the workers are all held up). The requests stalled are a row of the Server
+  events form, not a band of the workers' chart.
+* **Workers chart** (a Gantt chart: the *Workers* tab of the form *General Info → Server events → List* opens). One row per worker
+  process, labeled by its pid, minute by minute: how busy it was and the type of its longest call. Over a span of 6
+  hours or less (a focus or a time interval), every call it ran, as long as it ran: click one for its operation.
+  A worker killed at a limit (`timeout after Ns`, or `CPU time limit (N) reached`: Odoo 19 raises in the request
+  and the worker exits) ends with a red ✕ and its label turns red; the request it was stuck in, which the log has no
+  line for (Odoo logs a request when it ends), is hatched from its last call (or the time limit before the kill) to
+  the kill. Hover either for **what it was doing**: each distinct line the worker logged during that request, once, with its time range
+  and count (e.g. `base_import: importing 556 rows...`, then `13:31:00 → 14:15:58 ×390 ir.actions.server(2519,) ...`), and
+  always the last line it logged, whatever its level (often the access line of its last finished request: what it
+  did just before going silent), also under the event in the table and in the exports. The events the
+  histogram marks (*Chart items & series*) and the selected ones are drawn as lines. Over 60 processes in the span (a long log: recycled workers get new pids), rows are
+  worker slots: a process takes the row of one that ended before it, with a white tick where it changes and the
+  pids in the row's tooltip; a process takes the first free row, so the rows below the first fill only while more ran
+  at once. Cron jobs blocking workers show up here.
+* **Cron workers chart** (the *Cron workers* tab of the same form): the same chart for the cron runs alone, one row
+  per process that ran crons, each cell (the database of its longest run) and each run colored by the database it
+  ran for: which database's crons keep the cron workers busy. With databases picked, two colors only: theirs in
+  blue, every other database's in gray, to see whether the picked ones get to run before the cron worker times out
+  (every database's runs stay, over the whole log's span). The subtitle says how many cron worker slots ran at
+  once and how many processes took turns in them, e.g. *1 cron worker slot, 11 successive processes (10 killed and
+  respawned)*: one worker at a time, replaced each time it was killed. Its kills and stack dumps are those of these workers.
+  Cron workers come first; an HTTP worker that ran a cron run gets an *HTTP* row below them. In worker slots, a cron
+  worker recycled takes the row of the one it replaces even when they share that minute, so one cron worker at a time
+  is one row. Under the chart, a table lists every database of the logs (whatever databases are picked) with its
+  successful and failed cron runs per day, on average over the span shown (failed as everywhere else: ended
+  `failed`, killed, or logged an ERROR while it ran); never a total, never a column per day. The time interval
+  applies; while comparing two intervals, each shows for A, for B (each over its interval's length) and the change.
+
 ## Table rows
 
 * **Click** an operation, app or type to open a full-screen page with tabs: its numbers and example log lines
-  (slowest, first, first failing), the *details behind the grouping*, its operations (for an app or type), the
-  *lines logged while processing* and the *raw log lines*.
+  (slowest, first, first failing), the *details behind the grouping*, its *failures*, its operations (for an app or
+  type), the *lines logged while processing* and the *raw log lines*.
 * **Right-click** to select it: it becomes a histogram item and a row of the *Selected items* table. Right-click
   again to deselect it.
 * The **Select** button on its page does the same.
@@ -160,11 +303,22 @@ them, session ids (from Odoo 19.4), raw URLs, cron ids and run status. For a war
 behind each `#`, the user ids and records named in the message or its traceback, and the client of the request it
 was logged during.
 
-*Histogram* (operations, apps and types) shows how long their calls took: the number of calls per span of
+*Histogram* (operations, apps and types) first shows when their calls happened, over the time interval (or the
+whole log): one bar per bucket, the failed ones in red; a warning / error's and a slow query's forms show the same for
+their occurrences and runs. Below it, how long the calls took: the number of calls per span of
 milliseconds, the spans growing evenly on a log scale (…, 10, 15, 20, 30, 50, 70, 100 ms, …) so quick and slow calls
 both show, with the average, median and p95 marked. It follows the selection, time interval and filters like the rest of the
-form. Click a bar to add an item filter keeping only the calls in that span (*duration ms*), click it again to remove it.
-While it is on, the bars still count every call, the spans kept highlighted, so more spans can be added. Past 20,000 calls of one operation the counts are estimated from a sample of them.
+form. Click a bar, then another one (or the same one again), like the main histogram's time interval: an item filter
+then keeps only the calls in the spans from one to the other (*duration ms*); *Clear* under the chart removes it, Esc
+drops a half-picked range. While it is on, the bars still count every call, the spans kept highlighted, so another
+range can be picked. Past 20,000 calls of one operation the counts are estimated from a sample of them.
+
+*Failures* says why its calls failed. A call fails on an HTTP 5xx, a 4xx other than 404 (a 404 is mostly a
+scanner or a stale link), an `ERROR` / `CRITICAL` logged while it ran (matched like the *Logged during* lines, by
+worker and time), or a cron / automation run that ended `failed` or was killed. It counts once, whatever the cause.
+The tab lists the causes, the failing HTTP statuses and the errors logged while the calls ran (click one to open
+it). The table's *fails* and *fail %* columns, the *FAIL* count of *Errors & warnings*, the histogram's *failed*
+series, the filter editor's `failed` and `failure` fields and every export count the same failures.
 
 *Requests during runs* (cron jobs only) lists the requests that ran while the cron job ran: those whose span (their
 end less their duration) overlaps one of its runs, to the second. Its sheet shows their average time, and the tab
@@ -172,11 +326,27 @@ shows the same histogram of them, with their average and the average of every re
 They are re-found by reading the log again, like raw lines.
 
 The *Request time* statistic's *Histogram* button shows that histogram for every request of the selection, with the
-average marked.
+average marked. Pick a range of bars the same way to keep only the requests whose duration is in those spans (jobs and
+the rest stay): a custom condition `["|", ["kind", "!=", "request"], ["duration ms", "in", [...]]]`; *Clear* drops it.
+
+An app's or type's *Operations* tab lists its operations with the main table's columns: *Columns ▾* picks which (a
+choice of its own, kept), clicking a header sorts by it (again: the other way), clicking a row opens it and
+right-clicking selects it.
+
+The *Filter editor* statistic's *Reset to defaults* clears the time interval, the comparison, item filters, custom
+conditions, *only this IP* and the selected event, and puts every view setting back to its default. The Files and
+Databases picks stay.
 
 *Raw log lines* lists the operation's own lines (in log order or slowest first) or the message's occurrences.
+*Same worker only* shows, around the picked one, only the lines of the worker process that logged it (for a killed
+worker's event, that worker's), so other workers' lines do not get in between; the context lines then count only
+its lines. The lines of the databases left out in the Databases box are never shown around it.
 Click one to see the lines around it in the file, color coded: the occurrence itself, other occurrences of the
-same item, its parent (the request it was logged during) and what was logged during it.
+same item, its parent (the request it was logged during) and what was logged during it. Inside each line, like
+lnav: the time, process, level (by severity), database and logger of its header, then strings, IP addresses, HTTP
+statuses (by class), numbers and exception names, and a traceback's files, line numbers and functions.
+*Open in lnav* opens the file in lnav at the picked occurrence, in a new terminal window of the machine logtool
+runs on (`x-terminal-emulator`, else `xterm`); only a browser on that machine can.
 
 Matched log lines are the lines that have no timing of their own, such as the ORM trace
 `odoo.api: call stock.valuation.layer().search_read(...)` or INFO messages of add-ons. The worker that logged one
@@ -208,9 +378,18 @@ values share a *shape*: the SQL with every literal replaced by `?` and lists of 
 * They follow the selection: files, databases (each query counts as one line of its database), time interval (by
   when it was logged) and the filter editor (kind `slow_query`, fields `duration` and `sql`; see FILTERS.md).
   Item filters leave them alone, and *only this IP* drops them (a query has no client).
-* *General Info* counts them; its *List* button shows them in the table, grouped **By slow query**: one row per
+* *General Info* counts them; its *List* button scrolls to the **Slow queries** panel, shown only while the
+  selection has slow queries (with its own search and *Hide*): one row per
   shape (the 5,000 with the most time), with when its last run was logged, its database, its runs, their total,
   average and longest time, and its SQL with `?` for the literals. Sort by any column, search the SQL and database.
+* **Slow queries total**, always the first row: every run, its time, the longest. Its page groups the runs **by the
+  tables** their SQL reads (`FROM`, `JOIN`, subqueries) or writes (`UPDATE`, `INSERT INTO`, `DELETE FROM`), WITH
+  queries and functions left out: per table, read / write, its distinct queries, runs, total time, share of the slow
+  queries' time, average and longest. A query naming several tables is in each of their groups, so the groups add
+  up to more than the total. A query's own page lists its tables too. **Right-click** the total row (or *Select* on
+  its page) to plot every slow query on the histogram as one item. **Click** tables on its page to keep only their
+  slow queries (`["sq_table", "in", [...]]`): the table's rows, the total row and what the histogram plots of slow
+  queries (that item and any single query) narrow to them.
 * **Click** a row for the page of its longest run: the SQL highlighted (*Formatted* lays it out one clause per line, *As logged*
   keeps it as written, *Copy*), *Same shape* (the runs of its shape: their numbers, durations histogram and list)
   and *Running at the same time* (the requests and jobs of its database whose run overlapped it).
@@ -231,7 +410,8 @@ than 4 characters and common words such as `odoo`. IPv4 and IPv6 addresses and e
 Operation and cron names come from the database's own configuration and are kept: skim them before sharing the
 file widely.
 
-Besides the tables, it has every distinct warning / error, the details behind each row, a timeline per cron /
+Besides the tables, it has the whole server's workers and events (their messages scrubbed, no database),
+every distinct warning / error, the details behind each row, a timeline per cron /
 automation rule, per-client activity over time, the logins, the lines per log level, and `limits`: what this
 particular log cannot show (no DEBUG lines, no session per request, ...). `fields` explains each key.
 Slow queries are counted (`slow_queries`: by shape and the longest runs) without their SQL.
@@ -326,8 +506,8 @@ How:
 Known limits:
 
 * Seeking to an interval assumes log lines are at most ~3 minutes out of order.
-* A warning whose request ends in the next chunk, or just outside the time interval, is not matched to it. That is
-  about one request per worker per chunk boundary.
+* A warning whose request ends in the next chunk, or just outside the time interval, is not matched to it (and an
+  ERROR there does not make that request a failed one). That is at most one request per worker per chunk boundary.
 * Percentiles (p95) come from a sample of up to 20,000 calls per operation, so they are estimates on busy
   operations.
 
@@ -341,7 +521,7 @@ deleted when it stops. Folders left behind by a crash are removed at the next st
 
 The server listens on `127.0.0.1` only. It refuses requests whose `Host` is not a loopback name (DNS rebinding)
 and writes whose `Origin` is another site. `--host 0.0.0.0` exposes the loaded logs to your network and prints a
-warning.
+warning. *Live log* and *Open in lnav* only answer a browser on that machine.
 
 ## Documentation
 

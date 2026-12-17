@@ -14,7 +14,7 @@ const SQ_COLS = [
     {key: "max_s", label: "max s", tip: "Its longest run: clicking the row opens it."},
     {key: "head", label: "SQL (shape)", l: true, tip: "Its SQL with every literal replaced by ? and lists of values folded into one."},
 ];
-const sqData = () => (state.data && state.data.slowq) || {rows: [], n: 0, labels: {}};
+const sqData = () => ((showing() === "B" ? state.cmpData : state.data) || {}).slowq || {rows: [], n: 0, labels: {}};
 const fEpoch = s => new Date(s * 1000).toISOString().replace("T", " ").slice(0, 23);
 
 const sqDbs = r => r.dbs.length === 1 ? r.dbs[0] || "–" : `${r.dbs.length} databases`;
@@ -26,17 +26,25 @@ function sqRowHtml(r) {
 }
 
 function renderSqTable(T, bodyOnly) {
-    const d = sqData(), {key, dir} = state.sqSort, q = state.filter.trim().toLowerCase();
+    if (deltaOn()) return renderDeltaSqTable(T, bodyOnly);
+    const d = sqData(), {key, dir} = state.sqSort, q = state.sqFilter.trim().toLowerCase();
     const cache = d._sorted || (d._sorted = {});
     let rows = cache[key + dir] || (cache[key + dir] = d.rows.slice().sort((a, b) => {
         const x = key === "db" ? sqDbs(a) : a[key], y = key === "db" ? sqDbs(b) : b[key];
         return (typeof x === "number" ? x - y : String(x || "").localeCompare(String(y || ""))) * dir;
     }));
     if (q) rows = rows.filter(r => (r._s || (r._s = (r.dbs.join(" ") + " " + r.head).toLowerCase())).includes(q));
-    Object.assign(T, {rows, shown: Math.min(TABLE_CHUNK, rows.length), by: "slowq", denom: undefined, total: d.shapes || 0});
+    if (state.sqTables.length) rows = rows.filter(sqKeep);
+    Object.assign(T, {rows, shown: Math.min(TABLE_CHUNK, rows.length), by: "slowq", denom: undefined, total: d.shapes || 0, rowFn: sqRowHtml});
     setTableCount(T);
-    const body = rows.slice(0, T.shown).map(sqRowHtml).join("") ||
-        `<tr><td class="empty" colspan="${SQ_COLS.length}">${d.n ? "No matching slow queries" : "No slow queries in the selection"}</td></tr>`;
+    const t = sqTotals(d), dbs = new Set(d.rows.filter(sqKeep).flatMap(r => r.dbs)).size;
+    const total = `<tr class="evtotal link${isSqPicked(SQ_ALL) ? " picked" : ""}" data-sq-total="1"><td class="l"></td><td class="l dim">${dbs ? plural(dbs, "database") : ""}</td>` +   // always first
+        `<td style="color:${TONE.calls}">${nf0.format(t.n)}</td><td>${fSec(t.total_s)}</td><td style="color:${TONE.avg_ms}">${fSec(t.n ? t.total_s / t.n : 0)}</td>` +
+        `<td>${fSec(t.max_s)}</td><td class="op"><b>slow queries total</b> <span class="sub">· ${plural(t.shapes, "distinct query", "distinct queries")}` +
+        (state.sqTables.length ? ` of ${plural(state.sqTables.length, "table")}` : "") +
+        ` · click for them by table · right-click to plot them all</span></td></tr>`;
+    const body = total + (rows.slice(0, T.shown).map(sqRowHtml).join("") ||
+        `<tr><td class="empty" colspan="${SQ_COLS.length}">${d.n ? "No matching slow queries" : "No slow queries in the selection"}</td></tr>`);
     const tb = $(T.tbl + " tbody");
     if (bodyOnly && tb) {
         tb.innerHTML = body;
@@ -94,6 +102,12 @@ function renderSqlPane() {
         `<pre class="full sql">${sqlHtml(d.sql, lay)}</pre>`;
 }
 
+// every run of one shape in the selection ([[logged at s, seconds]]): comparing, A's, else B's
+const sqShapeRuns = shape => {
+    const runs = side => side.rows.filter(r => r.shape === shape).flatMap(r => r.runs);
+    return runs(sqData()).length || !comparing() ? runs(sqData()) : runs(onSide("B", sqData));
+};
+
 function sameShapeSection(d) {
     const s = d.same;
     if (!s.n) return `<div class="sub">No run of this query is left in the selection.</div>`;
@@ -104,6 +118,7 @@ function sameShapeSection(d) {
         f("Average · max", `${fSec(s.total_s / s.n)} s · ${fSec(s.max_s)} s`) + f("First · last", `${fEpoch(s.first)} · ${fEpoch(s.last)}`) + `</div>` +
         `<div class="msg-block"><span class="k">Shape <span class="sub">its SQL with every literal replaced by ?, lists folded</span></span>` +
         `<pre class="full sql">${sqlHtml(d.shape_text, true)}</pre></div></div>` +
+        `<div class="pane-card">${freqHist(sqShapeRuns(d.shape).map(([t]) => [Math.floor(t / 60), 1, 0, 0, 0, 0]).sort((a, b) => a[0] - b[0]), 1, "runs")}</div>` +
         `<div class="pane-card">${durHist(s.durations, [["this one", 1000 * d.s, "#ef8a5a"]], "runs")}</div>` +
         `<div class="pane-card"><div class="sub">${s.n > s.items.length ? `The ${nf0.format(s.items.length)} longest runs, in time order` : "Every run, in time order"}; click one to open it.</div>` +
         `<div class="table-wrap occwrap"><table class="static occtbl"><thead><tr><th class="l">logged at</th><th class="l">database</th><th>duration s</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
@@ -137,7 +152,9 @@ function sqDuringSection(sd, grouped) {
 function openSlowq(id) {
     if (!state.data) return false;
     pushForm();
-    const r = sqData().rows.find(x => x.id === id);                     // a shape's row, opened on its longest run
+    // showing the change: the run is A's or B's, and its form is read in that interval
+    const inB = deltaOn() && !sqData().rows.some(x => x.id === id) && onSide("B", sqData).rows.some(x => x.id === id);
+    const r = (inB ? onSide("B", sqData) : sqData()).rows.find(x => x.id === id);   // a shape's row, opened on its longest run
     form = {kind: "slowq", id, shape: r && r.shape, layout: form && form.kind === "slowq" ? form.layout : true};
     const seq = ++detailSeq;
     raw.seq++;
@@ -149,8 +166,8 @@ function openSlowq(id) {
                   {id: "same", label: r ? `Same shape (${nf0.format(r.n)})` : "Same shape", html: `<div id="sameSection">${loading}</div>`}];
     const logs = !SNAP && state.files.some(f => f.kind === "log");
     if (logs) tabs.push({id: "running", label: "Running at the same time", html: `<div class="pane-card" id="runSection">${loading}</div>`});
-    showForm("Slow query", head(null), tabs, "slowq");
-    const p = selectionParams();
+    showForm("Slow query" + (inB ? " · in B" : deltaOn() ? " · in A" : ""), head(null), tabs, "slowq");
+    const p = selectionParams(inB ? state.cmp : undefined);
     p.set("id", id);
     api("/api/slowq?" + p).then(d => {
         if (seq !== detailSeq) return;
@@ -159,7 +176,8 @@ function openSlowq(id) {
         const f = (k, val) => `<div class="fact"><span class="k">${k}</span><span class="val">${val}</span></div>`;
         $("#mSheet").innerHTML = head(d) + `<div class="facts">` + f("Started", `≈ ${fEpoch(d.t - d.s)}`) + f("Logged (ended)", fEpoch(d.t)) +
             f("Duration", `<span style="color:${TONE.avg_ms}">${fSec(d.s)} s</span>`) + f("Database", esc(d.db || "–")) +
-            f("Same shape", `${nf0.format(d.same.n)} run${d.same.n === 1 ? "" : "s"} in the selection`) + `</div>`;
+            f("Same shape", `${nf0.format(d.same.n)} run${d.same.n === 1 ? "" : "s"} in the selection`) +
+            f("Tables", (d.tables || []).map(([t, m]) => `${esc(t)} <span class="sub">${m}</span>`).join(", ") || "none found") + `</div>`;
         renderSqlPane();
         $("#sameSection").innerHTML = sameShapeSection(d);
         setTabLabel("same", `Same shape (${nf0.format(d.same.n)})`);
@@ -176,3 +194,105 @@ function openSlowq(id) {
     }).catch(e => { if (seq === detailSeq) $("#runSection").innerHTML = `<div class="sub err">${esc(e.message)}</div>`; });
     return true;
 }
+
+// ---- "slow queries total": the first row of the slow-query table; its form groups every run by the tables it reads
+// or writes (a query naming several tables is in each of their groups) ----
+const SQT_COLS = [["table", "table", "l"], ["access", "access", "l"], ["shapes", "queries"], ["n", "runs"], ["total_s", "total s"],
+                  ["pct", "% of time"], ["avg_s", "avg s"], ["max_s", "max s"]];
+
+// the slow queries the table filter keeps, added up (all of them without one)
+function sqTotals(d) {
+    if (!state.sqTables.length) return {n: d.n || 0, total_s: d.total_s || 0, max_s: d.max_s || 0, shapes: d.shapes || 0};
+    const rows = d.rows.filter(sqKeep);
+    return {n: rows.reduce((a, r) => a + r.n, 0), total_s: rows.reduce((a, r) => a + r.total_s, 0),
+            max_s: Math.max(0, ...rows.map(r => r.max_s)), shapes: rows.length};
+}
+
+function setSqTables(list) {
+    state.sqTables = list;
+    if (state.data) renderSqPanel(true);
+    if (!state.hidden.hist) renderHist();
+    renderStats();                                                   // the filter card counts them
+    if (form && form.kind === "sqtotal") renderSqTotal();
+}
+
+// the Slow queries form (General Info's Slow queries card, List): the slow queries' table
+function openSqList() {
+    if (!state.data) return false;
+    pushForm();
+    form = {kind: "sqlist"};
+    raw.seq++;
+    const tabs = [{id: "sqlist", label: "Slow queries", html: `<div class="pane-card">` +
+        `<div class="panel-tools sqtools"><span class="count" id="sqCount"></span> <input type="search" id="sqFilter" placeholder="Filter (SQL or database)…" spellcheck="false" value="${esc(state.sqFilter)}"></div>` +
+        `<div id="sqBody"><div class="table-wrap"><table id="sqTbl"></table></div></div><div class="sub" id="sqNone" hidden>No slow-query log in the selection.</div></div>`}];
+    showForm("Slow queries" + (deltaOn() ? " · change from A to B" : ""), `<div class="mhead"><span class="badge b-slow-queries">slow queries</span>` +
+        `<span class="sub">${state.interval ? "in the time interval" : "in the whole selection"}</span></div>`, tabs, "slowq");
+    renderSqPanel();
+    return true;
+}
+
+function openSqTotal() {
+    if (!state.data) return false;
+    const sort = form && form.kind === "sqtotal" ? form.sort : ["total_s", -1];
+    pushForm();
+    form = {kind: "sqtotal", sort, keys: []};
+    raw.seq++;
+    const d = sqData(), f = (k, val) => `<div class="fact"><span class="k">${k}</span><span class="val">${val}</span></div>`;
+    const sheet = `<div class="mhead"><span class="badge b-slow-queries">slow queries</span><span><b>${nf0.format(d.n)}</b> runs</span>` +
+        `<span class="sub">${state.interval ? "in the time interval" : "in the whole selection"}</span>` +
+        (state.data.hist_key ? selButton().replace("Selected items are plotted", "Selecting it plots every slow query (those of the filtered tables)") : "") +
+        `</div><div class="facts">` +
+        f("Distinct queries", nf0.format(d.shapes || 0)) + f("Total time", fDur(d.total_s || 0)) +
+        f("Average · max", `${fSec(d.n ? d.total_s / d.n : 0)} s · ${fSec(d.max_s || 0)} s`) +
+        f("Tables", nf0.format((d.by_table || []).filter(t => t.table).length)) + `</div>`;
+    showForm("Slow queries", sheet, [{id: "tables", label: `By table (${nf0.format((d.by_table || []).length)})`,
+                                      html: `<div class="pane-card" id="sqtBody"></div>`}], "slowq");
+    renderSqTotal();
+    return true;
+}
+
+function renderSqTotal() {
+    if (!$("#sqtBody")) return;
+    const d = sqData(), [sk, dir] = form.sort, rows = (d.by_table || []).slice();
+    rows.sort((a, b) => (typeof a[sk] === "number" ? dir * (a[sk] - b[sk]) : dir * String(a[sk]).localeCompare(String(b[sk]))) ||
+        a.table.localeCompare(b.table));
+    const th = ([k, label, cls]) => `<th class="${cls || ""} link" data-sqt-sort="${k}">${label}${sk === k ? (dir < 0 ? " ▼" : " ▲") : ""}</th>`;
+    form.keys = rows.map(r => r.table);
+    const keep = new Set(state.sqTables), t = sqTotals(d);
+    $("#sqtBody").innerHTML = !rows.length ? `<div class="sub">No slow query in the selection.</div>` :
+        (keep.size ? `<div class="sub">Filter: ${plural(t.n, "run")} of ${plural(t.shapes, "distinct query", "distinct queries")} kept, those of ` +
+                     `${plural(keep.size, "table")} (the table, the total and the histogram's slow queries) <button class="btn ghost" id="sqtClear">Clear</button></div>` : "") +
+        `<div class="sub srcnote">Every run grouped by the tables its SQL reads (FROM, JOIN, subqueries) or writes (UPDATE, INSERT INTO, ` +
+        `DELETE FROM). A query naming several tables is in each of their groups, so the groups add up to more than the total. ` +
+        `Click rows to keep only the slow queries of those tables (a filter); click a column to sort.</div>` +
+        `<div class="table-wrap formtbl"><table class="static"><thead><tr><th></th>${SQT_COLS.map(th).join("")}</tr></thead><tbody>` +
+        rows.map((r, i) => `<tr class="link${keep.has(r.table) ? " picked" : ""}" data-sqt-i="${i}"><td>${keep.has(r.table) ? "✓" : ""}</td>` +
+            `<td class="l">${r.table ? esc(r.table) : `<span class="sub">none found</span>`}</td><td class="l dim">${esc(r.access)}</td>` +
+            `<td>${nf0.format(r.shapes)}</td><td style="color:${TONE.calls}">${nf0.format(r.n)}</td><td>${fSec(r.total_s)}</td><td>${fPct(r.pct)}</td>` +
+            `<td style="color:${TONE.avg_ms}">${fSec(r.avg_s)}</td><td>${fSec(r.max_s)}</td></tr>`).join("") + `</tbody></table></div>`;
+}
+
+document.addEventListener("contextmenu", e => {                      // right-click the total: plot every slow query, or not
+    if (!e.target.closest("#sqTbl tr[data-sq-total]") || !(state.data && state.data.hist_key)) return;
+    e.preventDefault();
+    const was = isSqPicked(SQ_ALL);
+    toggleSqTag(SQ_ALL);
+    showTip(`${was ? "Removed" : "Added"} every slow query ${was ? "from" : "to"} the histogram`, e.clientX, e.clientY);
+    setTimeout(hideTip, 1400);
+});
+
+document.addEventListener("click", e => {
+    if (e.target.closest("#sqtClear")) return setSqTables([]);
+    const row = e.target.closest("[data-sqt-i]");
+    if (row && form && form.kind === "sqtotal") {                    // a table: keep its slow queries, or not any more
+        const k = form.keys[+row.dataset.sqtI];
+        return setSqTables(state.sqTables.includes(k) ? state.sqTables.filter(x => x !== k) : state.sqTables.concat([k]));
+    }
+    if (e.target.closest("#sqTbl tr[data-sq-total]")) return openSqTotal();
+    const s = e.target.closest("[data-sqt-sort]");
+    if (s && form && form.kind === "sqtotal") {                      // sort by a column (again: the other way)
+        const k = s.dataset.sqtSort;
+        form.sort = [k, form.sort[0] === k ? -form.sort[1] : k === "table" || k === "access" ? 1 : -1];
+        renderSqTotal();
+    }
+});

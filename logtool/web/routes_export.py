@@ -63,7 +63,7 @@ def api_export_html():
         if not isinstance(view, dict) or not isinstance(view.get("items"), list):
             raise NoData("view must be the page's view settings")
         snapshot = export_html(set(request.args.getlist("exclude_db")), set(request.args.getlist("exclude_file")),
-                               _interval_arg(), _ff_arg(), _pins_arg(), view)
+                               _interval_arg(), _ff_arg(), _pins_arg(), view, _interval_arg("from2", "to2"))
         static = {}                                          # the stylesheet and every script: index.html inlines them,
         for name in sorted(os.listdir(app.static_folder)):   # the scripts in its own load order
             if name.endswith((".css", ".js")):
